@@ -372,6 +372,9 @@ async fn route(app: &App, request: Request, request_id: &str, origin: Option<&st
         {
             Err(fail(403, "AccessDenied", "Access Denied"))
         }
+        Ok(verified) if !scope_allows(app, &verified.access_key, &ctx) => {
+            Err(fail(403, "AccessDenied", "Access Denied"))
+        }
         Ok(verified) => {
             tracing::debug!(payload = %if verified.payload.len() == 64 { "sha256" } else { verified.payload.as_str() }, "Authenticated request");
             let intake = Intake::new(
@@ -396,6 +399,28 @@ async fn route(app: &App, request: Request, request_id: &str, origin: Option<&st
     };
     result.unwrap_or_else(|error| error_response(&ctx.request_id, &ctx.resource(), head, error))
 }
+
+/// Scoped keys may touch objects under their prefixes and list within them; nothing else.
+fn scope_allows(app: &App, access_key: &str, ctx: &Ctx<'_>) -> bool {
+    let Some(scopes) = app.config.scopes.get(access_key) else {
+        return true;
+    };
+    if ctx.bucket.is_empty() {
+        return false;
+    }
+    if !ctx.key.is_empty() {
+        return scopes
+            .iter()
+            .any(|scope| scope.covers(&ctx.bucket, &ctx.key));
+    }
+    let listing =
+        ctx.method == Method::GET && !UNSCOPED_BUCKET_QUERIES.iter().any(|name| ctx.has(name));
+    let prefix = ctx.query("prefix").unwrap_or_default();
+    listing && scopes.iter().any(|scope| scope.covers(&ctx.bucket, prefix))
+}
+
+const UNSCOPED_BUCKET_QUERIES: &[&str] =
+    &["uploads", "location", "versioning", "policy", "acl", "cors"];
 
 fn preflight(app: &App, ctx: &Ctx<'_>) -> Response {
     let Some(origin) = ctx
