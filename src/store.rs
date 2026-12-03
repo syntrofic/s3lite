@@ -1,0 +1,765 @@
+//! Local-directory object storage with an in-memory key index.
+//!
+//! Layout under the data directory:
+//! - `<bucket>/.bucket` marks a bucket and records its creation time.
+//! - `<bucket>/<aa>/<sha256(key)>.json` holds object metadata; `aa` is the hash prefix.
+//! - `<bucket>/<aa>/<sha256(key)>-<uuid>.data` holds the bytes of one object version.
+//! - `.tmp/` holds files being written; `.uploads/<id>/` holds multipart uploads.
+//!
+//! Every version is written to a fresh data file and published by atomically
+//! renaming its metadata, so readers never observe a partially written object.
+
+use crate::sigv4::sha256_hex;
+use anyhow::{Context, Result};
+use md5::{Digest, Md5};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    io::{Read, Write},
+    ops::Bound,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, SystemTime},
+};
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Attributes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// Standard response headers S3 stores with an object, e.g. `cache-control`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// User metadata without the `x-amz-meta-` prefix.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub user: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Meta {
+    pub key: String,
+    pub size: u64,
+    /// Hex ETag without quotes; multipart objects carry a `-N` suffix.
+    pub etag: String,
+    pub modified_ms: i64,
+    #[serde(flatten)]
+    pub attributes: Attributes,
+    data: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StoreError {
+    NoSuchBucket,
+    BucketNotEmpty,
+    NoSuchUpload,
+    InvalidPart,
+    InvalidPartOrder,
+    EntityTooSmall,
+    EntityTooLarge,
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for StoreError {}
+
+struct Bucket {
+    created_ms: i64,
+    objects: BTreeMap<String, Arc<Meta>>,
+}
+
+pub enum Entry {
+    Object(Arc<Meta>),
+    Prefix(String),
+}
+
+pub struct Listing {
+    pub entries: Vec<Entry>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Upload {
+    pub bucket: String,
+    pub key: String,
+    pub initiated_ms: i64,
+    pub attributes: Attributes,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Part {
+    pub number: u32,
+    pub etag: String,
+    pub size: u64,
+    pub modified_ms: i64,
+    file: String,
+}
+
+/// A fully written and synced temporary file.
+pub struct Written {
+    pub path: PathBuf,
+    pub size: u64,
+    /// Hex MD5 of the content.
+    pub etag: String,
+}
+
+pub struct Store {
+    root: PathBuf,
+    index: RwLock<BTreeMap<String, Bucket>>,
+    /// Serialises metadata publication so the disk and the index agree on the latest version.
+    writes: Mutex<()>,
+}
+
+pub fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn sync_dir(path: &Path) -> std::io::Result<()> {
+    fs::File::open(path)?.sync_all()
+}
+
+fn write_json_atomic(tmp_dir: &Path, target: &Path, value: &impl Serialize) -> Result<()> {
+    let tmp = tmp_dir.join(format!("{}.json", uuid::Uuid::new_v4()));
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(&serde_json::to_vec(value)?)?;
+    file.sync_all()?;
+    drop(file);
+    if let Err(error) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error.into());
+    }
+    if let Some(parent) = target.parent() {
+        sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+fn key_paths(key: &str) -> (String, String) {
+    let hash = sha256_hex(key);
+    (hash[..2].to_owned(), hash)
+}
+
+fn is_missing(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+}
+
+impl Store {
+    pub fn open(root: &Path) -> Result<Self> {
+        fs::create_dir_all(root).context("Create data directory")?;
+        let root = root.canonicalize()?;
+        let tmp = root.join(".tmp");
+        if tmp.exists() {
+            fs::remove_dir_all(&tmp).context("Clear temporary files")?;
+        }
+        fs::create_dir_all(&tmp)?;
+        fs::create_dir_all(root.join(".uploads"))?;
+        let mut buckets = BTreeMap::new();
+        for entry in fs::read_dir(&root)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.')
+                || !entry.file_type()?.is_dir()
+                || !crate::config::valid_bucket(&name)
+            {
+                continue;
+            }
+            let marker = entry.path().join(".bucket");
+            let Ok(raw) = fs::read(&marker) else { continue };
+            let created_ms = serde_json::from_slice::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|value| value["created_ms"].as_i64())
+                .unwrap_or_else(now_ms);
+            buckets.insert(
+                name,
+                Bucket {
+                    created_ms,
+                    objects: load_bucket(&entry.path())?,
+                },
+            );
+        }
+        Ok(Self {
+            root,
+            index: RwLock::new(buckets),
+            writes: Mutex::new(()),
+        })
+    }
+
+    pub fn temp_path(&self) -> PathBuf {
+        self.root
+            .join(".tmp")
+            .join(uuid::Uuid::new_v4().to_string())
+    }
+
+    pub fn buckets(&self) -> Vec<(String, i64)> {
+        let index = self.index.read().expect("Index lock");
+        index
+            .iter()
+            .map(|(name, bucket)| (name.clone(), bucket.created_ms))
+            .collect()
+    }
+
+    pub fn has_bucket(&self, bucket: &str) -> bool {
+        self.index.read().expect("Index lock").contains_key(bucket)
+    }
+
+    /// Returns `false` when the bucket already existed.
+    pub fn create_bucket(&self, bucket: &str) -> Result<bool> {
+        let _writes = self.writes.lock().expect("Write lock");
+        if self.has_bucket(bucket) {
+            return Ok(false);
+        }
+        let dir = self.root.join(bucket);
+        fs::create_dir_all(&dir)?;
+        let created_ms = now_ms();
+        write_json_atomic(
+            &self.root.join(".tmp"),
+            &dir.join(".bucket"),
+            &serde_json::json!({ "created_ms": created_ms }),
+        )?;
+        sync_dir(&self.root)?;
+        self.index.write().expect("Index lock").insert(
+            bucket.to_owned(),
+            Bucket {
+                created_ms,
+                objects: BTreeMap::new(),
+            },
+        );
+        Ok(true)
+    }
+
+    pub fn delete_bucket(&self, bucket: &str) -> Result<()> {
+        let _writes = self.writes.lock().expect("Write lock");
+        {
+            let index = self.index.read().expect("Index lock");
+            let found = index.get(bucket).ok_or(StoreError::NoSuchBucket)?;
+            if !found.objects.is_empty() {
+                return Err(StoreError::BucketNotEmpty.into());
+            }
+        }
+        if self.uploads_for(bucket)? {
+            return Err(StoreError::BucketNotEmpty.into());
+        }
+        self.index.write().expect("Index lock").remove(bucket);
+        fs::remove_dir_all(self.root.join(bucket))?;
+        Ok(())
+    }
+
+    fn uploads_for(&self, bucket: &str) -> Result<bool> {
+        for entry in fs::read_dir(self.root.join(".uploads"))? {
+            let path = entry?.path().join("upload.json");
+            if let Ok(raw) = fs::read(&path)
+                && serde_json::from_slice::<Upload>(&raw)
+                    .is_ok_and(|upload| upload.bucket == bucket)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn head(&self, bucket: &str, key: &str) -> Result<Option<Arc<Meta>>> {
+        let index = self.index.read().expect("Index lock");
+        let found = index.get(bucket).ok_or(StoreError::NoSuchBucket)?;
+        Ok(found.objects.get(key).cloned())
+    }
+
+    pub fn data_path(&self, bucket: &str, meta: &Meta) -> PathBuf {
+        self.root.join(bucket).join(&meta.data)
+    }
+
+    /// Publish a fully written and synced temporary file as the latest version of `key`.
+    pub fn publish(
+        &self,
+        bucket: &str,
+        key: &str,
+        temp: &Path,
+        size: u64,
+        etag: String,
+        attributes: Attributes,
+    ) -> Result<Arc<Meta>> {
+        let (shard, hash) = key_paths(key);
+        let bucket_dir = self.root.join(bucket);
+        let data = format!("{shard}/{hash}-{}.data", uuid::Uuid::new_v4());
+        let meta = Arc::new(Meta {
+            key: key.to_owned(),
+            size,
+            etag,
+            modified_ms: now_ms(),
+            attributes,
+            data,
+        });
+        let _writes = self.writes.lock().expect("Write lock");
+        if !self.has_bucket(bucket) {
+            let _ = fs::remove_file(temp);
+            return Err(StoreError::NoSuchBucket.into());
+        }
+        fs::create_dir_all(bucket_dir.join(&shard))?;
+        let data_path = bucket_dir.join(&meta.data);
+        if let Err(error) = fs::rename(temp, &data_path) {
+            let _ = fs::remove_file(temp);
+            return Err(error.into());
+        }
+        if let Err(error) = write_json_atomic(
+            &self.root.join(".tmp"),
+            &bucket_dir.join(format!("{shard}/{hash}.json")),
+            meta.as_ref(),
+        ) {
+            let _ = fs::remove_file(&data_path);
+            return Err(error);
+        }
+        let previous = self
+            .index
+            .write()
+            .expect("Index lock")
+            .get_mut(bucket)
+            .and_then(|found| found.objects.insert(key.to_owned(), Arc::clone(&meta)));
+        if let Some(previous) = previous {
+            let _ = fs::remove_file(bucket_dir.join(&previous.data));
+        }
+        Ok(meta)
+    }
+
+    /// Delete an object. Missing objects are not an error, as in S3.
+    pub fn delete(&self, bucket: &str, key: &str) -> Result<()> {
+        let _writes = self.writes.lock().expect("Write lock");
+        let removed = {
+            let mut index = self.index.write().expect("Index lock");
+            let found = index.get_mut(bucket).ok_or(StoreError::NoSuchBucket)?;
+            found.objects.remove(key)
+        };
+        if let Some(meta) = removed {
+            let (shard, hash) = key_paths(key);
+            let bucket_dir = self.root.join(bucket);
+            match fs::remove_file(bucket_dir.join(format!("{shard}/{hash}.json"))) {
+                Err(error) if !is_missing(&error) => return Err(error.into()),
+                _ => {}
+            }
+            let _ = fs::remove_file(bucket_dir.join(&meta.data));
+        }
+        Ok(())
+    }
+
+    /// List keys after `after` (exclusive) with `prefix`, rolling keys up to common prefixes on `delimiter`.
+    /// `after_prefix` marks `after` as a common prefix returned earlier, so all keys below it are skipped.
+    pub fn list(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        after: Option<&str>,
+        after_prefix: bool,
+        delimiter: Option<&str>,
+        max: usize,
+    ) -> Result<Listing> {
+        let index = self.index.read().expect("Index lock");
+        let found = index.get(bucket).ok_or(StoreError::NoSuchBucket)?;
+        let mut entries = Vec::new();
+        let start = match after {
+            Some(after) if after >= prefix => Bound::Excluded(after.to_owned()),
+            _ => Bound::Included(prefix.to_owned()),
+        };
+        let mut last_prefix: Option<String> = after.filter(|_| after_prefix).map(str::to_owned);
+        let mut truncated = false;
+        for (key, meta) in found.objects.range((start, Bound::Unbounded)) {
+            if !key.starts_with(prefix) {
+                break;
+            }
+            if let Some(common) = &last_prefix
+                && key.starts_with(common.as_str())
+            {
+                continue;
+            }
+            let rolled = delimiter.filter(|d| !d.is_empty()).and_then(|d| {
+                key[prefix.len()..]
+                    .find(d)
+                    .map(|at| key[..prefix.len() + at + d.len()].to_owned())
+            });
+            if entries.len() >= max {
+                truncated = true;
+                break;
+            }
+            match rolled {
+                Some(common) => {
+                    last_prefix = Some(common.clone());
+                    entries.push(Entry::Prefix(common));
+                }
+                None => entries.push(Entry::Object(Arc::clone(meta))),
+            }
+        }
+        Ok(Listing { entries, truncated })
+    }
+
+    fn upload_dir(&self, id: &str) -> Result<PathBuf> {
+        if uuid::Uuid::parse_str(id).map(|value| value.to_string()) != Ok(id.to_owned()) {
+            return Err(StoreError::NoSuchUpload.into());
+        }
+        Ok(self.root.join(".uploads").join(id))
+    }
+
+    pub fn create_upload(&self, bucket: &str, key: &str, attributes: Attributes) -> Result<String> {
+        if !self.has_bucket(bucket) {
+            return Err(StoreError::NoSuchBucket.into());
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let dir = self.upload_dir(&id)?;
+        fs::create_dir(&dir)?;
+        let upload = Upload {
+            bucket: bucket.to_owned(),
+            key: key.to_owned(),
+            initiated_ms: now_ms(),
+            attributes,
+        };
+        write_json_atomic(&self.root.join(".tmp"), &dir.join("upload.json"), &upload)?;
+        Ok(id)
+    }
+
+    pub fn upload(&self, bucket: &str, key: &str, id: &str) -> Result<Upload> {
+        let raw = fs::read(self.upload_dir(id)?.join("upload.json")).map_err(|error| {
+            if is_missing(&error) {
+                anyhow::Error::from(StoreError::NoSuchUpload)
+            } else {
+                error.into()
+            }
+        })?;
+        let upload: Upload = serde_json::from_slice(&raw)?;
+        if upload.bucket != bucket || upload.key != key {
+            return Err(StoreError::NoSuchUpload.into());
+        }
+        Ok(upload)
+    }
+
+    pub fn put_part(
+        &self,
+        bucket: &str,
+        key: &str,
+        id: &str,
+        number: u32,
+        written: Written,
+    ) -> Result<Part> {
+        let Written {
+            path: temp,
+            size,
+            etag,
+        } = written;
+        let temp = temp.as_path();
+        let result = (|| {
+            self.upload(bucket, key, id)?;
+            let dir = self.upload_dir(id)?;
+            let file = format!("{number}-{}.part", uuid::Uuid::new_v4());
+            fs::rename(temp, dir.join(&file))?;
+            let part = Part {
+                number,
+                etag,
+                size,
+                modified_ms: now_ms(),
+                file,
+            };
+            let _writes = self.writes.lock().expect("Write lock");
+            let previous = read_part(&dir, number);
+            write_json_atomic(
+                &self.root.join(".tmp"),
+                &dir.join(format!("{number}.json")),
+                &part,
+            )?;
+            if let Some(previous) = previous {
+                let _ = fs::remove_file(dir.join(previous.file));
+            }
+            Ok(part)
+        })();
+        let _ = fs::remove_file(temp);
+        result
+    }
+
+    pub fn parts(&self, bucket: &str, key: &str, id: &str) -> Result<Vec<Part>> {
+        self.upload(bucket, key, id)?;
+        let dir = self.upload_dir(id)?;
+        let mut parts = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if let Some(number) = name
+                .strip_suffix(".json")
+                .and_then(|value| value.parse::<u32>().ok())
+                && let Some(part) = read_part(&dir, number)
+            {
+                parts.push(part);
+            }
+        }
+        parts.sort_by_key(|part| part.number);
+        Ok(parts)
+    }
+
+    pub fn abort_upload(&self, bucket: &str, key: &str, id: &str) -> Result<()> {
+        self.upload(bucket, key, id)?;
+        fs::remove_dir_all(self.upload_dir(id)?)?;
+        Ok(())
+    }
+
+    /// Assemble the listed parts into one object. `requested` holds part numbers and ETags without quotes.
+    pub fn complete_upload(
+        &self,
+        bucket: &str,
+        key: &str,
+        id: &str,
+        requested: &[(u32, String)],
+        min_part: u64,
+        max_object: u64,
+    ) -> Result<Arc<Meta>> {
+        let upload = self.upload(bucket, key, id)?;
+        if requested.is_empty() {
+            return Err(StoreError::InvalidPart.into());
+        }
+        let available: BTreeMap<u32, Part> = self
+            .parts(bucket, key, id)?
+            .into_iter()
+            .map(|part| (part.number, part))
+            .collect();
+        let dir = self.upload_dir(id)?;
+        let mut chosen = Vec::with_capacity(requested.len());
+        let mut previous = 0;
+        for (number, etag) in requested {
+            if *number <= previous {
+                return Err(StoreError::InvalidPartOrder.into());
+            }
+            previous = *number;
+            let part = available
+                .get(number)
+                .filter(|part| part.etag == *etag)
+                .ok_or(StoreError::InvalidPart)?;
+            chosen.push(part.clone());
+        }
+        if chosen[..chosen.len() - 1]
+            .iter()
+            .any(|part| part.size < min_part)
+        {
+            return Err(StoreError::EntityTooSmall.into());
+        }
+        let total: u64 = chosen.iter().map(|part| part.size).sum();
+        if total > max_object {
+            return Err(StoreError::EntityTooLarge.into());
+        }
+        let temp = self.temp_path();
+        let mut combined = Md5::new();
+        let mut assemble = || -> Result<()> {
+            let mut output = fs::File::create(&temp)?;
+            let mut buffer = vec![0; 256 * 1024];
+            for part in &chosen {
+                let mut input = fs::File::open(dir.join(&part.file))?;
+                loop {
+                    let read = input.read(&mut buffer)?;
+                    if read == 0 {
+                        break;
+                    }
+                    output.write_all(&buffer[..read])?;
+                }
+                combined.update(hex::decode(&part.etag)?);
+            }
+            output.sync_all()?;
+            Ok(())
+        };
+        if let Err(error) = assemble() {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
+        let etag = format!("{}-{}", hex::encode(combined.finalize()), chosen.len());
+        let meta = self.publish(bucket, key, &temp, total, etag, upload.attributes)?;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(meta)
+    }
+
+    /// Remove multipart uploads that were started before `max_age` ago.
+    pub fn expire_uploads(&self, max_age: Duration) -> Result<usize> {
+        let cutoff = now_ms() - max_age.as_millis() as i64;
+        let mut removed = 0;
+        for entry in fs::read_dir(self.root.join(".uploads"))? {
+            let path = entry?.path();
+            let stale = match fs::read(path.join("upload.json")) {
+                Ok(raw) => serde_json::from_slice::<Upload>(&raw)
+                    .map_or(true, |upload| upload.initiated_ms < cutoff),
+                Err(_) => fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .is_ok_and(|modified| modified < SystemTime::now() - max_age),
+            };
+            if stale && fs::remove_dir_all(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+}
+
+fn read_part(dir: &Path, number: u32) -> Option<Part> {
+    fs::read(dir.join(format!("{number}.json")))
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+}
+
+fn load_bucket(dir: &Path) -> Result<BTreeMap<String, Arc<Meta>>> {
+    let mut objects = BTreeMap::new();
+    let mut referenced = HashSet::new();
+    let mut data_files = Vec::new();
+    for shard in fs::read_dir(dir)? {
+        let shard = shard?;
+        if !shard.file_type()?.is_dir() {
+            continue;
+        }
+        for file in fs::read_dir(shard.path())? {
+            let path = file?.path();
+            match path.extension().and_then(|value| value.to_str()) {
+                Some("json") => {
+                    let meta: Meta = serde_json::from_slice(&fs::read(&path)?)
+                        .with_context(|| format!("Read object metadata {}", path.display()))?;
+                    if dir.join(&meta.data).is_file() {
+                        referenced.insert(dir.join(&meta.data));
+                        objects.insert(meta.key.clone(), Arc::new(meta));
+                    } else {
+                        tracing::warn!("Dropping object metadata without data");
+                        fs::remove_file(&path)?;
+                    }
+                }
+                Some("data") => data_files.push(path),
+                _ => {}
+            }
+        }
+    }
+    for path in data_files {
+        if !referenced.contains(&path) {
+            // Left behind by a crash between data and metadata publication.
+            let _ = fs::remove_file(path);
+        }
+    }
+    Ok(objects)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(store: &Store, key: &str, body: &[u8]) -> Arc<Meta> {
+        let temp = store.temp_path();
+        fs::write(&temp, body).unwrap();
+        let etag = hex::encode(Md5::digest(body));
+        store
+            .publish(
+                "photos",
+                key,
+                &temp,
+                body.len() as u64,
+                etag,
+                Attributes::default(),
+            )
+            .unwrap()
+    }
+
+    fn names(listing: &Listing) -> Vec<String> {
+        listing
+            .entries
+            .iter()
+            .map(|entry| match entry {
+                Entry::Object(meta) => meta.key.clone(),
+                Entry::Prefix(prefix) => format!("{prefix}*"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn publishes_overwrites_lists_and_reloads() {
+        let root = std::env::temp_dir().join(format!("s3lite-store-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(&root).unwrap();
+        assert!(store.create_bucket("photos").unwrap());
+        assert!(!store.create_bucket("photos").unwrap());
+        for key in ["a/1.jpg", "a/2.jpg", "b/1.jpg", "c.jpg"] {
+            put(&store, key, key.as_bytes());
+        }
+        let first = put(&store, "c.jpg", b"first");
+        let second = put(&store, "c.jpg", b"second");
+        assert!(!store.data_path("photos", &first).exists());
+        assert_eq!(
+            fs::read(store.data_path("photos", &second)).unwrap(),
+            b"second"
+        );
+
+        let all = store
+            .list("photos", "", None, false, Some("/"), 10)
+            .unwrap();
+        assert_eq!(names(&all), ["a/*", "b/*", "c.jpg"]);
+        let page = store.list("photos", "", None, false, Some("/"), 1).unwrap();
+        assert!(page.truncated);
+        let next = store
+            .list("photos", "", Some("a/"), true, Some("/"), 1)
+            .unwrap();
+        assert_eq!(names(&next), ["b/*"]);
+        let nested = store
+            .list("photos", "a/", Some("a/1.jpg"), false, None, 10)
+            .unwrap();
+        assert_eq!(names(&nested), ["a/2.jpg"]);
+
+        store.delete("photos", "a/1.jpg").unwrap();
+        store.delete("photos", "missing").unwrap();
+        assert_eq!(
+            store
+                .delete_bucket("photos")
+                .unwrap_err()
+                .downcast::<StoreError>()
+                .unwrap(),
+            StoreError::BucketNotEmpty
+        );
+        drop(store);
+
+        let reopened = Store::open(&root).unwrap();
+        let keys = names(&reopened.list("photos", "", None, false, None, 10).unwrap());
+        assert_eq!(keys, ["a/2.jpg", "b/1.jpg", "c.jpg"]);
+        assert_eq!(reopened.head("photos", "c.jpg").unwrap().unwrap().size, 6);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn assembles_multipart_uploads_with_s3_etags() {
+        let root = std::env::temp_dir().join(format!("s3lite-store-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(&root).unwrap();
+        store.create_bucket("photos").unwrap();
+        let id = store
+            .create_upload("photos", "big.bin", Attributes::default())
+            .unwrap();
+        let mut etags = Vec::new();
+        for (number, body) in [(1, vec![1u8; 8]), (2, vec![2u8; 3])] {
+            let temp = store.temp_path();
+            fs::write(&temp, &body).unwrap();
+            let etag = hex::encode(Md5::digest(&body));
+            store
+                .put_part(
+                    "photos",
+                    "big.bin",
+                    &id,
+                    number,
+                    Written {
+                        path: temp,
+                        size: body.len() as u64,
+                        etag: etag.clone(),
+                    },
+                )
+                .unwrap();
+            etags.push((number, etag));
+        }
+        assert_eq!(
+            store
+                .complete_upload("photos", "big.bin", &id, &etags, 16, u64::MAX)
+                .unwrap_err()
+                .downcast::<StoreError>()
+                .unwrap(),
+            StoreError::EntityTooSmall
+        );
+        let meta = store
+            .complete_upload("photos", "big.bin", &id, &etags, 8, u64::MAX)
+            .unwrap();
+        assert_eq!(meta.size, 11);
+        assert!(meta.etag.ends_with("-2"));
+        let mut expected = Md5::new();
+        for (_, etag) in &etags {
+            expected.update(hex::decode(etag).unwrap());
+        }
+        assert_eq!(meta.etag, format!("{}-2", hex::encode(expected.finalize())));
+        assert!(store.upload("photos", "big.bin", &id).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+}

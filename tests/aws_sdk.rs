@@ -1,0 +1,539 @@
+//! End-to-end compatibility tests: the official AWS SDK for Rust against a real s3lite process.
+
+use aws_sdk_s3::{
+    Client,
+    config::{BehaviorVersion, Credentials, Region},
+    presigning::PresigningConfig,
+    primitives::ByteStream,
+    types::{CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier},
+};
+use std::{
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+const ACCESS: &str = "s3lite-test";
+const SECRET: &str = "test-secret-key-0123456789";
+
+struct Server {
+    child: Child,
+    port: u16,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start(data: &Path, port: u16) -> Server {
+    let child = Command::new(env!("CARGO_BIN_EXE_s3lite"))
+        .env("S3LITE_DATA", data)
+        .env("S3LITE_LISTEN", format!("127.0.0.1:{port}"))
+        .env("S3LITE_ACCESS_KEY_ID", ACCESS)
+        .env("S3LITE_SECRET_ACCESS_KEY", SECRET)
+        .env("S3LITE_BUCKETS", "photos")
+        .env("S3LITE_PUBLIC_BUCKETS", "public-assets")
+        .env("S3LITE_MIN_PART_BYTES", (5 * 1024 * 1024).to_string())
+        .env("S3LITE_LOG", "warn")
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("Start s3lite");
+    let server = Server { child, port };
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return server;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("s3lite did not start");
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn client(port: u16, secret: &str) -> Client {
+    let config = aws_sdk_s3::Config::builder()
+        .behavior_version(BehaviorVersion::latest())
+        .endpoint_url(format!("http://127.0.0.1:{port}"))
+        .region(Region::new("us-east-1"))
+        .force_path_style(true)
+        .credentials_provider(Credentials::new(ACCESS, secret, None, None, "test"))
+        .build();
+    Client::from_conf(config)
+}
+
+fn temp_dir() -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("s3lite-it-{}-{}", std::process::id(), free_port()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+async fn body(output: aws_sdk_s3::operation::get_object::GetObjectOutput) -> Vec<u8> {
+    output.body.collect().await.unwrap().into_bytes().to_vec()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn aws_sdk_round_trip() {
+    let data = temp_dir();
+    let port = free_port();
+    let server = start(&data, port);
+    let s3 = client(server.port, SECRET);
+
+    // Buckets.
+    s3.create_bucket().bucket("thumbs").send().await.unwrap();
+    let buckets: Vec<_> = s3
+        .list_buckets()
+        .send()
+        .await
+        .unwrap()
+        .buckets()
+        .iter()
+        .filter_map(|b| b.name().map(str::to_owned))
+        .collect();
+    assert_eq!(buckets, ["photos", "public-assets", "thumbs"]);
+    s3.head_bucket().bucket("photos").send().await.unwrap();
+    assert!(
+        s3.head_bucket()
+            .bucket("missing-bucket")
+            .send()
+            .await
+            .is_err()
+    );
+
+    // Put, head, get, range, conditional.
+    let key = "albums/2026 春/照片 #1+2.jpg";
+    let put = s3
+        .put_object()
+        .bucket("photos")
+        .key(key)
+        .content_type("image/jpeg")
+        .cache_control("max-age=60")
+        .metadata("origin", "camera")
+        .body(ByteStream::from_static(b"0123456789abcdef"))
+        .send()
+        .await
+        .unwrap();
+    let etag = put.e_tag().unwrap().to_owned();
+    assert_eq!(etag, "\"4032af8d61035123906e58e067140cc5\"");
+    let head = s3
+        .head_object()
+        .bucket("photos")
+        .key(key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.content_length(), Some(16));
+    assert_eq!(head.content_type(), Some("image/jpeg"));
+    assert_eq!(head.cache_control(), Some("max-age=60"));
+    assert_eq!(
+        head.metadata().unwrap().get("origin").map(String::as_str),
+        Some("camera")
+    );
+    let got = s3
+        .get_object()
+        .bucket("photos")
+        .key(key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(body(got).await, b"0123456789abcdef");
+    let ranged = s3
+        .get_object()
+        .bucket("photos")
+        .key(key)
+        .range("bytes=4-7")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ranged.content_range(), Some("bytes 4-7/16"));
+    assert_eq!(body(ranged).await, b"4567");
+    assert!(
+        s3.get_object()
+            .bucket("photos")
+            .key(key)
+            .if_none_match(&etag)
+            .send()
+            .await
+            .is_err()
+    );
+    assert!(
+        s3.get_object()
+            .bucket("photos")
+            .key(key)
+            .if_match("\"nope\"")
+            .send()
+            .await
+            .is_err()
+    );
+    s3.get_object()
+        .bucket("photos")
+        .key(key)
+        .if_match(&etag)
+        .send()
+        .await
+        .unwrap();
+    let missing = s3
+        .get_object()
+        .bucket("photos")
+        .key("missing")
+        .send()
+        .await
+        .unwrap_err();
+    assert!(missing.into_service_error().is_no_such_key());
+
+    // ListObjectsV2 with delimiter and pagination.
+    for name in [
+        "albums/a.jpg",
+        "albums/b.jpg",
+        "albums/sub/c.jpg",
+        "top.jpg",
+    ] {
+        s3.put_object()
+            .bucket("photos")
+            .key(name)
+            .body(ByteStream::from_static(b"x"))
+            .send()
+            .await
+            .unwrap();
+    }
+    let level = s3
+        .list_objects_v2()
+        .bucket("photos")
+        .prefix("albums/")
+        .delimiter("/")
+        .send()
+        .await
+        .unwrap();
+    let keys: Vec<_> = level.contents().iter().filter_map(|o| o.key()).collect();
+    let prefixes: Vec<_> = level
+        .common_prefixes()
+        .iter()
+        .filter_map(|p| p.prefix())
+        .collect();
+    assert_eq!(keys, ["albums/a.jpg", "albums/b.jpg"]);
+    assert_eq!(prefixes, ["albums/2026 春/", "albums/sub/"]);
+    let mut all = Vec::new();
+    let mut pages = s3
+        .list_objects_v2()
+        .bucket("photos")
+        .max_keys(2)
+        .into_paginator()
+        .send();
+    let mut page_count = 0;
+    while let Some(page) = pages.next().await {
+        page_count += 1;
+        all.extend(
+            page.unwrap()
+                .contents()
+                .iter()
+                .filter_map(|o| o.key().map(str::to_owned)),
+        );
+    }
+    assert_eq!(page_count, 3);
+    assert_eq!(
+        all,
+        [
+            "albums/2026 春/照片 #1+2.jpg",
+            "albums/a.jpg",
+            "albums/b.jpg",
+            "albums/sub/c.jpg",
+            "top.jpg"
+        ]
+    );
+    let v1 = s3
+        .list_objects()
+        .bucket("photos")
+        .prefix("albums/")
+        .max_keys(1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v1.is_truncated(), Some(true));
+    assert_eq!(v1.contents().len(), 1);
+
+    // Multipart upload with ListParts verification.
+    let big = "uploads/big.bin";
+    let first = vec![7u8; 5 * 1024 * 1024];
+    let second = vec![9u8; 1234];
+    let upload = s3
+        .create_multipart_upload()
+        .bucket("photos")
+        .key(big)
+        .content_type("application/octet-stream")
+        .send()
+        .await
+        .unwrap();
+    let id = upload.upload_id().unwrap().to_owned();
+    let mut completed = Vec::new();
+    for (number, part) in [(1, first.clone()), (2, second.clone())] {
+        let out = s3
+            .upload_part()
+            .bucket("photos")
+            .key(big)
+            .upload_id(&id)
+            .part_number(number)
+            .body(ByteStream::from(part))
+            .send()
+            .await
+            .unwrap();
+        completed.push(
+            CompletedPart::builder()
+                .part_number(number)
+                .e_tag(out.e_tag().unwrap())
+                .build(),
+        );
+    }
+    let listed = s3
+        .list_parts()
+        .bucket("photos")
+        .key(big)
+        .upload_id(&id)
+        .send()
+        .await
+        .unwrap();
+    let sizes: Vec<_> = listed.parts().iter().map(|p| p.size().unwrap()).collect();
+    assert_eq!(sizes, [5 * 1024 * 1024, 1234]);
+    let done = s3
+        .complete_multipart_upload()
+        .bucket("photos")
+        .key(big)
+        .upload_id(&id)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .set_parts(Some(completed))
+                .build(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert!(done.e_tag().unwrap().ends_with("-2\""));
+    let joined = body(
+        s3.get_object()
+            .bucket("photos")
+            .key(big)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(joined.len(), first.len() + second.len());
+    assert!(joined[..first.len()] == first[..] && joined[first.len()..] == second[..]);
+    let aborted = s3
+        .create_multipart_upload()
+        .bucket("photos")
+        .key("uploads/aborted.bin")
+        .send()
+        .await
+        .unwrap();
+    let aborted_id = aborted.upload_id().unwrap();
+    s3.abort_multipart_upload()
+        .bucket("photos")
+        .key("uploads/aborted.bin")
+        .upload_id(aborted_id)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        s3.list_parts()
+            .bucket("photos")
+            .key("uploads/aborted.bin")
+            .upload_id(aborted_id)
+            .send()
+            .await
+            .is_err()
+    );
+    let small_parts = s3
+        .create_multipart_upload()
+        .bucket("photos")
+        .key("uploads/small.bin")
+        .send()
+        .await
+        .unwrap();
+    let small_id = small_parts.upload_id().unwrap();
+    let mut small = Vec::new();
+    for number in 1..=2 {
+        let out = s3
+            .upload_part()
+            .bucket("photos")
+            .key("uploads/small.bin")
+            .upload_id(small_id)
+            .part_number(number)
+            .body(ByteStream::from_static(b"tiny"))
+            .send()
+            .await
+            .unwrap();
+        small.push(
+            CompletedPart::builder()
+                .part_number(number)
+                .e_tag(out.e_tag().unwrap())
+                .build(),
+        );
+    }
+    let too_small = s3
+        .complete_multipart_upload()
+        .bucket("photos")
+        .key("uploads/small.bin")
+        .upload_id(small_id)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .set_parts(Some(small))
+                .build(),
+        )
+        .send()
+        .await
+        .unwrap_err();
+    assert_eq!(
+        too_small.into_service_error().meta().code(),
+        Some("EntityTooSmall")
+    );
+
+    // Presigned PUT and GET through a plain HTTP client.
+    let http = reqwest::Client::new();
+    let presign = PresigningConfig::expires_in(Duration::from_secs(300)).unwrap();
+    let put_url = s3
+        .put_object()
+        .bucket("photos")
+        .key("direct/upload.webp")
+        .content_type("image/webp")
+        .presigned(presign.clone())
+        .await
+        .unwrap();
+    let mut request = http.put(put_url.uri()).body("RIFF....WEBP");
+    for (name, value) in put_url.headers() {
+        request = request.header(name, value);
+    }
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let get_url = s3
+        .get_object()
+        .bucket("photos")
+        .key("direct/upload.webp")
+        .presigned(presign)
+        .await
+        .unwrap();
+    let fetched = http.get(get_url.uri()).send().await.unwrap();
+    assert_eq!(fetched.status(), 200);
+    assert_eq!(fetched.headers()["content-type"], "image/webp");
+    assert_eq!(fetched.bytes().await.unwrap().as_ref(), b"RIFF....WEBP");
+    let tampered = get_url
+        .uri()
+        .replace("direct/upload.webp", "direct/other.webp");
+    assert_eq!(http.get(tampered).send().await.unwrap().status(), 403);
+    let unsigned = format!("http://127.0.0.1:{port}/photos/direct/upload.webp");
+    assert_eq!(http.get(&unsigned).send().await.unwrap().status(), 403);
+
+    // Anonymous reads only for configured public buckets.
+    s3.put_object()
+        .bucket("public-assets")
+        .key("logo.png")
+        .body(ByteStream::from_static(b"png"))
+        .send()
+        .await
+        .unwrap();
+    let public = http
+        .get(format!("http://127.0.0.1:{port}/public-assets/logo.png"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(public.status(), 200);
+    assert_eq!(
+        http.put(format!("http://127.0.0.1:{port}/public-assets/logo.png"))
+            .body("x")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    // Wrong secret is rejected.
+    let intruder = client(port, "wrong-secret-value");
+    let denied = intruder.list_buckets().send().await.unwrap_err();
+    assert_eq!(
+        denied.into_service_error().meta().code(),
+        Some("SignatureDoesNotMatch")
+    );
+
+    // Deletes.
+    s3.delete_object()
+        .bucket("photos")
+        .key("top.jpg")
+        .send()
+        .await
+        .unwrap();
+    s3.delete_object()
+        .bucket("photos")
+        .key("never-existed")
+        .send()
+        .await
+        .unwrap();
+    let batch = Delete::builder()
+        .objects(
+            ObjectIdentifier::builder()
+                .key("albums/a.jpg")
+                .build()
+                .unwrap(),
+        )
+        .objects(
+            ObjectIdentifier::builder()
+                .key("albums/b.jpg")
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .unwrap();
+    let deleted = s3
+        .delete_objects()
+        .bucket("photos")
+        .delete(batch)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.deleted().len(), 2);
+    assert!(s3.delete_bucket().bucket("photos").send().await.is_err());
+    s3.delete_bucket().bucket("thumbs").send().await.unwrap();
+
+    // Data survives a restart.
+    drop(server);
+    let server = start(&data, port);
+    let s3 = client(server.port, SECRET);
+    let remaining: Vec<_> = s3
+        .list_objects_v2()
+        .bucket("photos")
+        .send()
+        .await
+        .unwrap()
+        .contents()
+        .iter()
+        .filter_map(|o| o.key().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        remaining,
+        [
+            "albums/2026 春/照片 #1+2.jpg",
+            "albums/sub/c.jpg",
+            "direct/upload.webp",
+            "uploads/big.bin"
+        ]
+    );
+    let again = s3
+        .get_object()
+        .bucket("photos")
+        .key(key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.e_tag(), Some(etag.as_str()));
+    drop(server);
+    std::fs::remove_dir_all(data).unwrap();
+}
