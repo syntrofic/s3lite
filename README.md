@@ -43,7 +43,8 @@ docker run -d -p 9000:9000 -v s3lite-data:/data \
 
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |
-| `S3LITE_ACCESS_KEY_ID`、`S3LITE_SECRET_ACCESS_KEY` | 必填 | 唯一一组访问密钥；也可用 `*_FILE` 变体从文件读取 |
+| `S3LITE_ACCESS_KEY_ID`、`S3LITE_SECRET_ACCESS_KEY` | 必填 | 主访问密钥，可读写；也可用 `*_FILE` 变体从文件读取 |
+| `S3LITE_READ_ONLY_ACCESS_KEY_ID`、`S3LITE_READ_ONLY_SECRET_ACCESS_KEY` | 空 | 可选的只读密钥，只允许 GET 和 HEAD（读取、列举），写入和删除返回 `403 AccessDenied`；同样支持 `*_FILE` |
 | `S3LITE_LISTEN` | `127.0.0.1:9000`（镜像内 `0.0.0.0:9000`） | 监听地址 |
 | `S3LITE_DATA` | `data`（镜像内 `/data`） | 数据目录 |
 | `S3LITE_REGION` | `us-east-1` | `GetBucketLocation` 和 `HeadBucket` 返回的区域；签名接受客户端使用的任意区域 |
@@ -80,6 +81,15 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked          # 单元测试（含 AWS 文档中的 SigV4 和分块签名示例）+ AWS SDK for Rust 端到端测试
 cargo build --locked && bash tests/awscli.sh   # AWS CLI v2 兼容性测试
+```
+
+### 持续集成
+
+CI 定义在 [`ci/github-workflow.yml`](ci/github-workflow.yml)，包括 fmt、clippy、测试、AWS CLI 兼容性测试，以及 Docker 镜像构建与冒烟测试。推送这个仓库所用的令牌没有 GitHub `workflow` 权限，所以文件暂时没放进 `.github/workflows/`。启用方法：由有该权限的账号把文件移到 `.github/workflows/ci.yml` 后提交。可以在网页上新建该文件并粘贴内容，也可以先执行 `gh auth refresh -s workflow`，再运行：
+
+```sh
+git mv ci/github-workflow.yml .github/workflows/ci.yml
+git commit -m "Enable CI" && git push
 ```
 
 在开发机上的实测（x86_64 Linux，release 构建，glibc 动态链接）：二进制 1.8 MB（musl 静态链接版 1.9 MB）；空闲常驻内存约 4 MB；用 AWS CLI 分片上传并下载 200 MB 文件、同时用 32 个并发连接写入 3000 个 20 KB 对象后，峰值常驻内存约 40 MB。

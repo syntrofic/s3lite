@@ -1,5 +1,11 @@
 use anyhow::{Context, Result, bail, ensure};
-use std::{collections::HashMap, env, net::SocketAddr, path::PathBuf, str::FromStr};
+use std::{
+    collections::{HashMap, HashSet},
+    env,
+    net::SocketAddr,
+    path::PathBuf,
+    str::FromStr,
+};
 
 #[derive(Clone)]
 pub struct Config {
@@ -8,6 +14,8 @@ pub struct Config {
     pub region: String,
     /// Access key ID to secret access key.
     pub credentials: HashMap<String, String>,
+    /// Access keys limited to GET and HEAD requests.
+    pub read_only: HashSet<String>,
     pub buckets: Vec<String>,
     pub public_buckets: Vec<String>,
     pub cors_origins: Vec<String>,
@@ -22,6 +30,7 @@ impl std::fmt::Debug for Config {
             .field("data", &self.data)
             .field("region", &self.region)
             .field("access_keys", &self.credentials.len())
+            .field("read_only_keys", &self.read_only.len())
             .field("buckets", &self.buckets)
             .field("public_buckets", &self.public_buckets)
             .finish_non_exhaustive()
@@ -90,6 +99,33 @@ impl Config {
             ),
             _ => bail!("Set both S3LITE_ACCESS_KEY_ID and S3LITE_SECRET_ACCESS_KEY"),
         }
+        let mut read_only = HashSet::new();
+        match (
+            secret("S3LITE_READ_ONLY_ACCESS_KEY_ID")?,
+            secret("S3LITE_READ_ONLY_SECRET_ACCESS_KEY")?,
+        ) {
+            (Some(access), Some(secret)) => {
+                ensure!(
+                    (3..=128).contains(&access.len())
+                        && access.bytes().all(|b| b.is_ascii_graphic() && b != b'/'),
+                    "S3LITE_READ_ONLY_ACCESS_KEY_ID must be 3-128 printable characters without '/'"
+                );
+                ensure!(
+                    secret.len() >= 8,
+                    "S3LITE_READ_ONLY_SECRET_ACCESS_KEY must have at least 8 characters"
+                );
+                ensure!(
+                    !credentials.contains_key(&access),
+                    "The read-only access key must differ from the main access key"
+                );
+                credentials.insert(access.clone(), secret);
+                read_only.insert(access);
+            }
+            (None, None) => {}
+            _ => bail!(
+                "Set both S3LITE_READ_ONLY_ACCESS_KEY_ID and S3LITE_READ_ONLY_SECRET_ACCESS_KEY"
+            ),
+        }
         let buckets = list("S3LITE_BUCKETS");
         let public_buckets = list("S3LITE_PUBLIC_BUCKETS");
         for bucket in buckets.iter().chain(&public_buckets) {
@@ -100,6 +136,7 @@ impl Config {
             data: PathBuf::from(env::var_os("S3LITE_DATA").unwrap_or_else(|| "data".into())),
             region: var("S3LITE_REGION", "us-east-1".to_owned())?,
             credentials,
+            read_only,
             buckets,
             public_buckets,
             cors_origins: list("S3LITE_CORS_ORIGINS"),

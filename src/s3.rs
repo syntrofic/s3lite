@@ -366,6 +366,12 @@ async fn route(app: &App, request: Request, request_id: &str, origin: Option<&st
         )
     };
     let result = match verified {
+        Ok(verified)
+            if app.config.read_only.contains(&verified.access_key)
+                && !matches!(ctx.method, Method::GET | Method::HEAD) =>
+        {
+            Err(fail(403, "AccessDenied", "Access Denied"))
+        }
         Ok(verified) => {
             tracing::debug!(payload = %if verified.payload.len() == 64 { "sha256" } else { verified.payload.as_str() }, "Authenticated request");
             let intake = Intake::new(

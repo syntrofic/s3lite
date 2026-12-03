@@ -1,0 +1,44 @@
+# 启用方法见 README「持续集成」一节：移到 .github/workflows/ci.yml 即可生效。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: AWS CLI compatibility
+        run: |
+          aws --version
+          cargo build --locked
+          bash tests/awscli.sh
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t s3lite:ci .
+      - name: Smoke test image
+        run: |
+          docker run -d --name s3lite -p 9000:9000 \
+            -e S3LITE_ACCESS_KEY_ID=ci-access -e S3LITE_SECRET_ACCESS_KEY=ci-secret-0123456789 \
+            -e S3LITE_BUCKETS=ci-bucket s3lite:ci
+          for _ in $(seq 50); do curl -fsS http://127.0.0.1:9000/-/health && break; sleep 0.2; done
+          AWS_ACCESS_KEY_ID=ci-access AWS_SECRET_ACCESS_KEY=ci-secret-0123456789 AWS_DEFAULT_REGION=us-east-1 \
+            aws --endpoint-url http://127.0.0.1:9000 s3 ls s3://ci-bucket
+          docker logs s3lite

@@ -16,6 +16,8 @@ use std::{
 
 const ACCESS: &str = "s3lite-test";
 const SECRET: &str = "test-secret-key-0123456789";
+const READER: &str = "s3lite-reader";
+const READER_SECRET: &str = "reader-secret-key-0123456789";
 
 struct Server {
     child: Child,
@@ -35,6 +37,8 @@ fn start(data: &Path, port: u16) -> Server {
         .env("S3LITE_LISTEN", format!("127.0.0.1:{port}"))
         .env("S3LITE_ACCESS_KEY_ID", ACCESS)
         .env("S3LITE_SECRET_ACCESS_KEY", SECRET)
+        .env("S3LITE_READ_ONLY_ACCESS_KEY_ID", READER)
+        .env("S3LITE_READ_ONLY_SECRET_ACCESS_KEY", READER_SECRET)
         .env("S3LITE_BUCKETS", "photos")
         .env("S3LITE_PUBLIC_BUCKETS", "public-assets")
         .env("S3LITE_MIN_PART_BYTES", (5 * 1024 * 1024).to_string())
@@ -61,12 +65,16 @@ fn free_port() -> u16 {
 }
 
 fn client(port: u16, secret: &str) -> Client {
+    client_as(port, ACCESS, secret)
+}
+
+fn client_as(port: u16, access: &str, secret: &str) -> Client {
     let config = aws_sdk_s3::Config::builder()
         .behavior_version(BehaviorVersion::latest())
         .endpoint_url(format!("http://127.0.0.1:{port}"))
         .region(Region::new("us-east-1"))
         .force_path_style(true)
-        .credentials_provider(Credentials::new(ACCESS, secret, None, None, "test"))
+        .credentials_provider(Credentials::new(access, secret, None, None, "test"))
         .build();
     Client::from_conf(config)
 }
@@ -536,4 +544,88 @@ async fn aws_sdk_round_trip() {
     assert_eq!(again.e_tag(), Some(etag.as_str()));
     drop(server);
     std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_only_key_cannot_write() {
+    let data = temp_dir();
+    let server = start(&data, free_port());
+    let admin = client(server.port, SECRET);
+    let reader = client_as(server.port, READER, READER_SECRET);
+    admin
+        .put_object()
+        .bucket("photos")
+        .key("a.txt")
+        .body(ByteStream::from_static(b"hello"))
+        .send()
+        .await
+        .unwrap();
+    let got = reader
+        .get_object()
+        .bucket("photos")
+        .key("a.txt")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(body(got).await, b"hello");
+    reader
+        .head_object()
+        .bucket("photos")
+        .key("a.txt")
+        .send()
+        .await
+        .unwrap();
+    let listed = reader
+        .list_objects_v2()
+        .bucket("photos")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(listed.key_count(), Some(1));
+    let denied = |error: String| assert!(error.contains("AccessDenied"), "{error}");
+    let put = reader
+        .put_object()
+        .bucket("photos")
+        .key("b.txt")
+        .body(ByteStream::from_static(b"nope"))
+        .send()
+        .await
+        .unwrap_err();
+    denied(format!("{:?}", put.into_service_error()));
+    let delete = reader
+        .delete_object()
+        .bucket("photos")
+        .key("a.txt")
+        .send()
+        .await
+        .unwrap_err();
+    denied(format!("{:?}", delete.into_service_error()));
+    let multipart = reader
+        .create_multipart_upload()
+        .bucket("photos")
+        .key("c.bin")
+        .send()
+        .await
+        .unwrap_err();
+    denied(format!("{:?}", multipart.into_service_error()));
+    assert!(
+        admin
+            .head_object()
+            .bucket("photos")
+            .key("a.txt")
+            .send()
+            .await
+            .is_ok()
+    );
+    assert!(
+        admin
+            .head_object()
+            .bucket("photos")
+            .key("b.txt")
+            .send()
+            .await
+            .is_err()
+    );
+    drop(server);
+    let _ = std::fs::remove_dir_all(data);
 }

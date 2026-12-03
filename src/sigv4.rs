@@ -112,6 +112,8 @@ pub enum AuthError {
 
 #[derive(Clone, Debug)]
 pub struct Verified {
+    /// The access key that signed the request.
+    pub access_key: String,
     /// Payload hash declared by the client (`x-amz-content-sha256`).
     pub payload: String,
     /// State needed to verify `aws-chunked` signatures.
@@ -265,6 +267,7 @@ pub fn verify(
             return Err(AuthError::SignatureMismatch);
         }
         return Ok(Verified {
+            access_key: credential.access_key.to_owned(),
             payload,
             chunk: ChunkSigner {
                 key,
@@ -325,6 +328,7 @@ pub fn verify(
         return Err(AuthError::SignatureMismatch);
     }
     Ok(Verified {
+        access_key: credential.access_key.to_owned(),
         payload,
         chunk: ChunkSigner {
             key,
