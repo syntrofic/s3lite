@@ -16,6 +16,8 @@ pub struct Config {
     pub credentials: HashMap<String, String>,
     /// Access keys limited to GET and HEAD requests.
     pub read_only: HashSet<String>,
+    /// Access keys limited to objects under `bucket/prefix` scopes (from S3LITE_SCOPED_KEYS_FILE).
+    pub scopes: HashMap<String, Vec<Scope>>,
     pub buckets: Vec<String>,
     pub public_buckets: Vec<String>,
     pub cors_origins: Vec<String>,
@@ -31,6 +33,7 @@ impl std::fmt::Debug for Config {
             .field("region", &self.region)
             .field("access_keys", &self.credentials.len())
             .field("read_only_keys", &self.read_only.len())
+            .field("scoped_keys", &self.scopes.len())
             .field("buckets", &self.buckets)
             .field("public_buckets", &self.public_buckets)
             .finish_non_exhaustive()
@@ -64,6 +67,81 @@ fn secret(key: &str) -> Result<Option<String>> {
         return Ok(Some(value.trim_end_matches(['\r', '\n']).to_owned()));
     }
     Ok(env::var(key).ok().filter(|value| !value.is_empty()))
+}
+
+/// One `bucket/prefix` grant of a scoped key. An empty prefix grants the whole bucket.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scope {
+    pub bucket: String,
+    pub prefix: String,
+}
+
+impl Scope {
+    pub fn covers(&self, bucket: &str, key: &str) -> bool {
+        self.bucket == bucket && key.starts_with(&self.prefix)
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopedKey {
+    access_key_id: String,
+    secret_access_key: String,
+    #[serde(default)]
+    read_only: bool,
+    scopes: Vec<String>,
+}
+
+fn check_key(access: &str, secret: &str) -> Result<()> {
+    ensure!(
+        (3..=128).contains(&access.len())
+            && access.bytes().all(|b| b.is_ascii_graphic() && b != b'/'),
+        "Access key IDs must be 3-128 printable characters without '/'"
+    );
+    ensure!(
+        secret.len() >= 8,
+        "Secret access keys must have at least 8 characters"
+    );
+    Ok(())
+}
+
+/// Parse the JSON array of scoped keys. Scopes look like `bucket/` or `bucket/some/prefix/`.
+pub fn parse_scoped_keys(
+    text: &str,
+    credentials: &mut HashMap<String, String>,
+    read_only: &mut HashSet<String>,
+) -> Result<HashMap<String, Vec<Scope>>> {
+    let keys: Vec<ScopedKey> =
+        serde_json::from_str(text).context("Invalid S3LITE_SCOPED_KEYS_FILE")?;
+    let mut scopes = HashMap::new();
+    for key in keys {
+        check_key(&key.access_key_id, &key.secret_access_key)?;
+        ensure!(
+            !credentials.contains_key(&key.access_key_id),
+            "Access key IDs must be unique"
+        );
+        ensure!(
+            !key.scopes.is_empty(),
+            "A scoped key needs at least one scope"
+        );
+        let mut parsed = Vec::new();
+        for scope in &key.scopes {
+            let (bucket, prefix) = scope
+                .split_once('/')
+                .context("Scopes look like bucket/prefix")?;
+            ensure!(valid_bucket(bucket), "Invalid bucket name in a scope");
+            parsed.push(Scope {
+                bucket: bucket.to_owned(),
+                prefix: prefix.to_owned(),
+            });
+        }
+        if key.read_only {
+            read_only.insert(key.access_key_id.clone());
+        }
+        credentials.insert(key.access_key_id.clone(), key.secret_access_key);
+        scopes.insert(key.access_key_id, parsed);
+    }
+    Ok(scopes)
 }
 
 pub fn valid_bucket(name: &str) -> bool {
@@ -126,6 +204,14 @@ impl Config {
                 "Set both S3LITE_READ_ONLY_ACCESS_KEY_ID and S3LITE_READ_ONLY_SECRET_ACCESS_KEY"
             ),
         }
+        let scopes = match env::var_os("S3LITE_SCOPED_KEYS_FILE") {
+            Some(path) => parse_scoped_keys(
+                &std::fs::read_to_string(&path).context("Read S3LITE_SCOPED_KEYS_FILE")?,
+                &mut credentials,
+                &mut read_only,
+            )?,
+            None => HashMap::new(),
+        };
         let buckets = list("S3LITE_BUCKETS");
         let public_buckets = list("S3LITE_PUBLIC_BUCKETS");
         for bucket in buckets.iter().chain(&public_buckets) {
@@ -137,6 +223,7 @@ impl Config {
             region: var("S3LITE_REGION", "us-east-1".to_owned())?,
             credentials,
             read_only,
+            scopes,
             buckets,
             public_buckets,
             cors_origins: list("S3LITE_CORS_ORIGINS"),
@@ -148,5 +235,45 @@ impl Config {
             "S3LITE_MAX_OBJECT_BYTES must be positive"
         );
         Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_keys_parse_and_cover() {
+        let mut credentials = HashMap::from([("ADMIN".to_owned(), "admin-secret".to_owned())]);
+        let mut read_only = HashSet::new();
+        let scopes = parse_scoped_keys(
+            r#"[{"access_key_id":"APP1","secret_access_key":"secret-one","scopes":["media/app1/"]},
+                {"access_key_id":"READER","secret_access_key":"secret-two","read_only":true,"scopes":["media/app1/","media/app2/"]}]"#,
+            &mut credentials,
+            &mut read_only,
+        )
+        .unwrap();
+        assert_eq!(credentials.len(), 3);
+        assert!(read_only.contains("READER") && !read_only.contains("APP1"));
+        let app1 = &scopes["APP1"];
+        assert!(app1.iter().any(|s| s.covers("media", "app1/x.webp")));
+        assert!(!app1.iter().any(|s| s.covers("media", "app2/x.webp")));
+        assert!(!app1.iter().any(|s| s.covers("other", "app1/x.webp")));
+        assert!(
+            parse_scoped_keys(
+                r#"[{"access_key_id":"ADMIN","secret_access_key":"xxxxxxxx","scopes":["media/"]}]"#,
+                &mut credentials,
+                &mut read_only
+            )
+            .is_err()
+        );
+        assert!(
+            parse_scoped_keys(
+                r#"[{"access_key_id":"NEW","secret_access_key":"xxxxxxxx","scopes":["media"]}]"#,
+                &mut credentials,
+                &mut read_only
+            )
+            .is_err()
+        );
     }
 }

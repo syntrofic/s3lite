@@ -45,6 +45,7 @@ docker run -d -p 9000:9000 -v s3lite-data:/data \
 | --- | --- | --- |
 | `S3LITE_ACCESS_KEY_ID`、`S3LITE_SECRET_ACCESS_KEY` | 必填 | 主访问密钥，可读写；也可用 `*_FILE` 变体从文件读取 |
 | `S3LITE_READ_ONLY_ACCESS_KEY_ID`、`S3LITE_READ_ONLY_SECRET_ACCESS_KEY` | 空 | 可选的只读密钥，只允许 GET 和 HEAD（读取、列举），写入和删除返回 `403 AccessDenied`；同样支持 `*_FILE` |
+| `S3LITE_SCOPED_KEYS_FILE` | 空 | 可选，JSON 数组，每项 `{"access_key_id","secret_access_key","read_only":false,"scopes":["bucket/前缀/"]}`。范围密钥只能读写范围内的对象、只能在范围内列举（`prefix` 参数必须落在范围里），不能列 bucket、建删 bucket；`read_only: true` 时再限制为 GET/HEAD。适合多个应用共用一个 s3lite 而互不可见 |
 | `S3LITE_LISTEN` | `127.0.0.1:9000`（镜像内 `0.0.0.0:9000`） | 监听地址 |
 | `S3LITE_DATA` | `data`（镜像内 `/data`） | 数据目录 |
 | `S3LITE_REGION` | `us-east-1` | `GetBucketLocation` 和 `HeadBucket` 返回的区域；签名接受客户端使用的任意区域 |
