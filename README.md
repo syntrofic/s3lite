@@ -17,7 +17,18 @@ Syntrofic 的图片服务（`image-service`）通过 S3 协议从这里拉取原
 | 鉴权 | `Authorization` 头签名、预签名 URL（`X-Amz-*` 查询参数，最长 7 天）、`aws-chunked` 流式上传（逐块验证 `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` 签名，接受 `STREAMING-UNSIGNED-PAYLOAD-TRAILER`）、`x-amz-content-sha256` 与 `Content-MD5` 校验 |
 | 元数据 | `Content-Type`、`Cache-Control`、`Content-Disposition`、`Content-Encoding`、`Content-Language`、`Expires`、`x-amz-meta-*` |
 
-未实现的请求返回标准的 `NotImplemented`：CopyObject/UploadPartCopy、版本控制、ACL/策略、标签、生命周期、对象锁、ListMultipartUploads、虚拟主机风格寻址等。权限模型是“持有密钥即可读写全部桶”，另可把指定桶设为匿名只读。
+未实现的请求返回标准的 `NotImplemented`：CopyObject/UploadPartCopy、版本控制、ACL/策略、标签、生命周期、对象锁、ListMultipartUploads、虚拟主机风格寻址等。权限模型：主密钥可读写全部桶；可另配只读密钥、按“桶/前缀”授权的范围密钥（见下文），并可把指定桶设为匿名只读。
+
+## 范围密钥与签名注意事项
+
+范围密钥（`S3LITE_SCOPED_KEYS_FILE`）让多个应用共用一个实例而互不可见。每个范围写作 `桶/前缀/`，例如 `photos/app/`：
+
+- 对象请求（GET、HEAD、PUT、DELETE、分片上传）只有在对象键落在某个范围内时才放行，否则返回 `403 AccessDenied`。
+- 列举（ListObjectsV2、ListObjects）**必须带 `prefix` 参数，且 `prefix` 要落在某个范围内**。不带 `prefix`、`prefix` 为空、只是范围的一部分（范围 `photos/app/` 下的 `app`、`ap`）或在范围之外，都返回 `403 AccessDenied`；`prefix=app/nested/` 这样比范围更窄的值可以。
+- 桶级操作（ListBuckets、CreateBucket、DeleteBucket、GetBucketLocation 以及 `uploads`、`versioning`、`policy`、`acl`、`cors` 等子资源）一律拒绝。
+- `"read_only": true` 的范围密钥再限制为 GET/HEAD。
+
+SigV4 对查询串有严格要求：服务端先对参数名和值做百分号解码（权限判断用解码后的值），再按规范重新编码、按名称排序后验签。规范编码里除 `A-Z a-z 0-9 - . _ ~` 外的字符都要编码，所以 `prefix=app/` 签名时必须写成 `prefix=app%2F`，且请求行里的查询串要与签名所用的一致。AWS SDK 和 AWS CLI 会自动处理；自己拼 SigV4 的客户端如果在签名里漏编码 `/`，会得到 `403 SignatureDoesNotMatch`，容易误判为权限不足（权限不足是 `AccessDenied`）。
 
 ## 运行
 
@@ -80,7 +91,7 @@ SDK 需要开启路径风格，例如 Rust 的 `force_path_style(true)`、JavaSc
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked          # 单元测试（含 AWS 文档中的 SigV4 和分块签名示例）+ AWS SDK for Rust 端到端测试
+cargo test --locked          # 单元测试（含 AWS 文档中的 SigV4 和分块签名示例）+ AWS SDK for Rust 端到端测试（含只读密钥与范围密钥）
 cargo build --locked && bash tests/awscli.sh   # AWS CLI v2 兼容性测试
 ```
 

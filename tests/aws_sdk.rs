@@ -18,6 +18,10 @@ const ACCESS: &str = "s3lite-test";
 const SECRET: &str = "test-secret-key-0123456789";
 const READER: &str = "s3lite-reader";
 const READER_SECRET: &str = "reader-secret-key-0123456789";
+const SCOPED_APP: &str = "s3lite-app";
+const SCOPED_APP_SECRET: &str = "app-secret-key-0123456789";
+const SCOPED_OTHER: &str = "s3lite-other";
+const SCOPED_OTHER_SECRET: &str = "other-secret-key-0123456789";
 
 struct Server {
     child: Child,
@@ -32,7 +36,15 @@ impl Drop for Server {
 }
 
 fn start(data: &Path, port: u16) -> Server {
-    let child = Command::new(env!("CARGO_BIN_EXE_s3lite"))
+    start_with_scopes(data, port, None)
+}
+
+fn start_with_scopes(data: &Path, port: u16, scoped_keys: Option<&Path>) -> Server {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_s3lite"));
+    if let Some(path) = scoped_keys {
+        command.env("S3LITE_SCOPED_KEYS_FILE", path);
+    }
+    let child = command
         .env("S3LITE_DATA", data)
         .env("S3LITE_LISTEN", format!("127.0.0.1:{port}"))
         .env("S3LITE_ACCESS_KEY_ID", ACCESS)
@@ -628,4 +640,177 @@ async fn read_only_key_cannot_write() {
     );
     drop(server);
     let _ = std::fs::remove_dir_all(data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scoped_key_is_confined_to_its_prefix() {
+    let data = temp_dir();
+    let keys = data.join("scoped-keys.json");
+    std::fs::write(
+        &keys,
+        format!(
+            r#"[
+              {{"access_key_id":"{SCOPED_APP}","secret_access_key":"{SCOPED_APP_SECRET}","scopes":["photos/app/"]}},
+              {{"access_key_id":"{SCOPED_OTHER}","secret_access_key":"{SCOPED_OTHER_SECRET}","scopes":["photos/other/"]}}
+            ]"#
+        ),
+    )
+    .unwrap();
+    let server = start_with_scopes(&data, free_port(), Some(&keys));
+    let admin = client(server.port, SECRET);
+    let app = client_as(server.port, SCOPED_APP, SCOPED_APP_SECRET);
+    let other = client_as(server.port, SCOPED_OTHER, SCOPED_OTHER_SECRET);
+    let denied = |error: String| assert!(error.contains("AccessDenied"), "{error}");
+    let put = |client: &Client, key: &'static str, bytes: &'static [u8]| {
+        client
+            .put_object()
+            .bucket("photos")
+            .key(key)
+            .body(ByteStream::from_static(bytes))
+            .send()
+    };
+
+    // Read, write and delete work inside the scope and nowhere else.
+    put(&app, "app/one.txt", b"one").await.unwrap();
+    put(&app, "app/nested/two.txt", b"two").await.unwrap();
+    put(&other, "other/three.txt", b"three").await.unwrap();
+    denied(format!(
+        "{:?}",
+        put(&app, "other/x.txt", b"x")
+            .await
+            .unwrap_err()
+            .into_service_error()
+    ));
+    denied(format!(
+        "{:?}",
+        put(&app, "app", b"x")
+            .await
+            .unwrap_err()
+            .into_service_error()
+    ));
+    let got = app
+        .get_object()
+        .bucket("photos")
+        .key("app/one.txt")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(body(got).await, b"one");
+    let outside = app
+        .get_object()
+        .bucket("photos")
+        .key("other/three.txt")
+        .send()
+        .await
+        .unwrap_err();
+    denied(format!("{:?}", outside.into_service_error()));
+
+    // ListObjects must carry a prefix inside the scope. The SDK percent-encodes `/` in the
+    // query string, which is the canonical SigV4 form the server expects.
+    let listed = app
+        .list_objects_v2()
+        .bucket("photos")
+        .prefix("app/")
+        .send()
+        .await
+        .unwrap();
+    let keys: Vec<_> = listed.contents().iter().filter_map(|o| o.key()).collect();
+    assert_eq!(keys, ["app/nested/two.txt", "app/one.txt"]);
+    let narrower = app
+        .list_objects_v2()
+        .bucket("photos")
+        .prefix("app/nested/")
+        .delimiter("/")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(narrower.key_count(), Some(1));
+    for prefix in [None, Some(""), Some("other/"), Some("ap"), Some("app")] {
+        let mut request = app.list_objects_v2().bucket("photos");
+        if let Some(prefix) = prefix {
+            request = request.prefix(prefix);
+        }
+        let error = request.send().await.unwrap_err();
+        denied(format!("{prefix:?}: {:?}", error.into_service_error()));
+    }
+
+    // Bucket-level operations stay closed.
+    denied(format!(
+        "{:?}",
+        app.list_buckets()
+            .send()
+            .await
+            .unwrap_err()
+            .into_service_error()
+    ));
+    // Multipart uploads are object operations: allowed in scope, denied outside it.
+    let upload = app
+        .create_multipart_upload()
+        .bucket("photos")
+        .key("app/big.bin")
+        .send()
+        .await
+        .unwrap();
+    app.abort_multipart_upload()
+        .bucket("photos")
+        .key("app/big.bin")
+        .upload_id(upload.upload_id().unwrap())
+        .send()
+        .await
+        .unwrap();
+    denied(format!(
+        "{:?}",
+        app.create_multipart_upload()
+            .bucket("photos")
+            .key("other/big.bin")
+            .send()
+            .await
+            .unwrap_err()
+            .into_service_error()
+    ));
+    denied(format!(
+        "{:?}",
+        app.delete_bucket()
+            .bucket("photos")
+            .send()
+            .await
+            .unwrap_err()
+            .into_service_error()
+    ));
+
+    // Deletes are confined too, and the other app's object survived everything above.
+    let cross = app
+        .delete_object()
+        .bucket("photos")
+        .key("other/three.txt")
+        .send()
+        .await
+        .unwrap_err();
+    denied(format!("{:?}", cross.into_service_error()));
+    app.delete_object()
+        .bucket("photos")
+        .key("app/one.txt")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        admin
+            .head_object()
+            .bucket("photos")
+            .key("other/three.txt")
+            .send()
+            .await
+            .is_ok()
+    );
+    assert!(
+        admin
+            .head_object()
+            .bucket("photos")
+            .key("app/one.txt")
+            .send()
+            .await
+            .is_err()
+    );
+    drop(server);
+    std::fs::remove_dir_all(data).unwrap();
 }
