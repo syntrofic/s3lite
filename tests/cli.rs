@@ -130,6 +130,44 @@ fn init_and_key_lifecycle_never_list_secrets() {
         serde_json::from_str::<Value>(&listed).unwrap(),
         serde_json::json!([])
     );
+    let upload_id = "123e4567-e89b-42d3-a456-426614174000";
+    let upload_dir = root.path().join("data/.uploads").join(upload_id);
+    fs::create_dir_all(&upload_dir).unwrap();
+    fs::write(
+        upload_dir.join("upload.json"),
+        r#"{"bucket":"media","key":"app/big.bin","initiated_ms":1,"attributes":{}}"#,
+    )
+    .unwrap();
+    let uploads = success(run(
+        root.path(),
+        &["uploads", "list", "--data", "data", "--json"],
+    ));
+    assert!(uploads.contains(upload_id));
+    let denied = run(
+        root.path(),
+        &[
+            "uploads",
+            "abort",
+            "--data",
+            "data",
+            "--upload-id",
+            upload_id,
+        ],
+    );
+    assert!(!denied.status.success());
+    success(run(
+        root.path(),
+        &[
+            "uploads",
+            "abort",
+            "--data",
+            "data",
+            "--upload-id",
+            upload_id,
+            "--yes",
+        ],
+    ));
+    assert!(!upload_dir.exists());
     assert!(
         success(run(root.path(), &["fsck", "--data", "data", "--json"]))
             .contains("\"missing_data\": []")

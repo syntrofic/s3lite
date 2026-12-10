@@ -40,6 +40,19 @@ fn start(data: &Path, port: u16) -> Server {
 }
 
 fn start_with_scopes(data: &Path, port: u16, scoped_keys: Option<&Path>) -> Server {
+    start_with_options(data, port, scoped_keys, 0)
+}
+
+fn start_with_trash(data: &Path, port: u16, trash_days: u64) -> Server {
+    start_with_options(data, port, None, trash_days)
+}
+
+fn start_with_options(
+    data: &Path,
+    port: u16,
+    scoped_keys: Option<&Path>,
+    trash_days: u64,
+) -> Server {
     let mut command = Command::new(env!("CARGO_BIN_EXE_s3lite"));
     if let Some(path) = scoped_keys {
         command.env("S3LITE_SCOPED_KEYS_FILE", path);
@@ -54,6 +67,7 @@ fn start_with_scopes(data: &Path, port: u16, scoped_keys: Option<&Path>) -> Serv
         .env("S3LITE_BUCKETS", "photos")
         .env("S3LITE_PUBLIC_BUCKETS", "public-assets")
         .env("S3LITE_MIN_PART_BYTES", (5 * 1024 * 1024).to_string())
+        .env("S3LITE_TRASH_DAYS", trash_days.to_string())
         .env("S3LITE_LOG", "warn")
         .stdout(Stdio::null())
         .spawn()
@@ -603,6 +617,286 @@ async fn fsck_detects_same_size_content_corruption() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn copy_object_and_upload_part_copy_work() {
+    let data = temp_dir();
+    let port = free_port();
+    let server = start(&data, port);
+    let s3 = client(server.port, SECRET);
+    s3.put_object()
+        .bucket("photos")
+        .key("source.txt")
+        .content_type("text/plain")
+        .metadata("origin", "copy-test")
+        .body(ByteStream::from_static(b"copy-me"))
+        .send()
+        .await
+        .unwrap();
+    let copied = s3
+        .copy_object()
+        .bucket("photos")
+        .key("copied.txt")
+        .copy_source("photos/source.txt")
+        .send()
+        .await
+        .unwrap();
+    assert!(copied.copy_object_result().unwrap().e_tag().is_some());
+    let copied = s3
+        .get_object()
+        .bucket("photos")
+        .key("copied.txt")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(body(copied).await, b"copy-me");
+    let head = s3
+        .head_object()
+        .bucket("photos")
+        .key("copied.txt")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.content_type(), Some("text/plain"));
+    assert_eq!(
+        head.metadata().unwrap().get("origin").map(String::as_str),
+        Some("copy-test")
+    );
+
+    let source = vec![42u8; 6 * 1024 * 1024];
+    s3.put_object()
+        .bucket("photos")
+        .key("large-source.bin")
+        .body(ByteStream::from(source.clone()))
+        .send()
+        .await
+        .unwrap();
+    let upload = s3
+        .create_multipart_upload()
+        .bucket("photos")
+        .key("copied-part.bin")
+        .send()
+        .await
+        .unwrap();
+    let id = upload.upload_id().unwrap();
+    let part = s3
+        .upload_part_copy()
+        .bucket("photos")
+        .key("copied-part.bin")
+        .upload_id(id)
+        .part_number(1)
+        .copy_source("photos/large-source.bin")
+        .copy_source_range("bytes=0-5242879")
+        .send()
+        .await
+        .unwrap();
+    let completed = s3
+        .complete_multipart_upload()
+        .bucket("photos")
+        .key("copied-part.bin")
+        .upload_id(id)
+        .multipart_upload(
+            CompletedMultipartUpload::builder()
+                .parts(
+                    CompletedPart::builder()
+                        .part_number(1)
+                        .e_tag(part.copy_part_result().unwrap().e_tag().unwrap())
+                        .build(),
+                )
+                .build(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert!(completed.e_tag().is_some());
+    let fetched = s3
+        .get_object()
+        .bucket("photos")
+        .key("copied-part.bin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(body(fetched).await, source[..5 * 1024 * 1024]);
+    drop(server);
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_multipart_uploads() {
+    let data = temp_dir();
+    let port = free_port();
+    let server = start(&data, port);
+    let s3 = client(server.port, SECRET);
+    let first = s3
+        .create_multipart_upload()
+        .bucket("photos")
+        .key("uploads/a.bin")
+        .send()
+        .await
+        .unwrap();
+    let second = s3
+        .create_multipart_upload()
+        .bucket("photos")
+        .key("uploads/b.bin")
+        .send()
+        .await
+        .unwrap();
+    let listed = s3
+        .list_multipart_uploads()
+        .bucket("photos")
+        .prefix("uploads/")
+        .send()
+        .await
+        .unwrap();
+    let keys: Vec<_> = listed
+        .uploads()
+        .iter()
+        .filter_map(|upload| upload.key())
+        .collect();
+    assert_eq!(keys, ["uploads/a.bin", "uploads/b.bin"]);
+    let ids: Vec<_> = listed
+        .uploads()
+        .iter()
+        .filter_map(|upload| upload.upload_id())
+        .collect();
+    assert_eq!(
+        ids,
+        [first.upload_id().unwrap(), second.upload_id().unwrap()]
+    );
+    drop(server);
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trash_can_be_listed_restored_and_purged() {
+    let data = temp_dir();
+    let port = free_port();
+    let server = start_with_trash(&data, port, 1);
+    let s3 = client(server.port, SECRET);
+    s3.put_object()
+        .bucket("photos")
+        .key("trash/me.txt")
+        .body(ByteStream::from_static(b"recover-me"))
+        .send()
+        .await
+        .unwrap();
+    s3.delete_object()
+        .bucket("photos")
+        .key("trash/me.txt")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        s3.head_object()
+            .bucket("photos")
+            .key("trash/me.txt")
+            .send()
+            .await
+            .is_err()
+    );
+    assert!(s3.delete_bucket().bucket("photos").send().await.is_err());
+    drop(server);
+
+    let listed = Command::new(env!("CARGO_BIN_EXE_s3lite"))
+        .arg("trash")
+        .arg("list")
+        .arg("--data")
+        .arg(&data)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let records: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(records.as_array().unwrap().len(), 1);
+    assert_eq!(records[0]["key"], "trash/me.txt");
+    let checked = Command::new(env!("CARGO_BIN_EXE_s3lite"))
+        .arg("fsck")
+        .arg("--data")
+        .arg(&data)
+        .arg("--deep")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap();
+    assert_eq!(report["deleted_objects"], 1);
+
+    let restored = Command::new(env!("CARGO_BIN_EXE_s3lite"))
+        .arg("trash")
+        .arg("restore")
+        .arg("--data")
+        .arg(&data)
+        .arg("--bucket")
+        .arg("photos")
+        .arg("--key")
+        .arg("trash/me.txt")
+        .output()
+        .unwrap();
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    let server = start_with_trash(&data, port, 1);
+    let s3 = client(server.port, SECRET);
+    assert_eq!(
+        body(
+            s3.get_object()
+                .bucket("photos")
+                .key("trash/me.txt")
+                .send()
+                .await
+                .unwrap()
+        )
+        .await,
+        b"recover-me"
+    );
+    s3.delete_object()
+        .bucket("photos")
+        .key("trash/me.txt")
+        .send()
+        .await
+        .unwrap();
+    drop(server);
+
+    let purged = Command::new(env!("CARGO_BIN_EXE_s3lite"))
+        .arg("trash")
+        .arg("purge")
+        .arg("--data")
+        .arg(&data)
+        .arg("--bucket")
+        .arg("photos")
+        .arg("--key")
+        .arg("trash/me.txt")
+        .arg("--yes")
+        .output()
+        .unwrap();
+    assert!(
+        purged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&purged.stderr)
+    );
+    let server = start_with_trash(&data, port, 1);
+    let s3 = client(server.port, SECRET);
+    assert!(
+        s3.head_object()
+            .bucket("photos")
+            .key("trash/me.txt")
+            .send()
+            .await
+            .is_err()
+    );
+    drop(server);
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn read_only_key_cannot_write() {
     let data = temp_dir();
     let server = start(&data, free_port());
@@ -748,6 +1042,24 @@ async fn scoped_key_is_confined_to_its_prefix() {
         .await
         .unwrap_err();
     denied(format!("{:?}", outside.into_service_error()));
+    denied(format!(
+        "{:?}",
+        app.copy_object()
+            .bucket("photos")
+            .key("app/stolen.txt")
+            .copy_source("photos/other/three.txt")
+            .send()
+            .await
+            .unwrap_err()
+            .into_service_error()
+    ));
+    app.copy_object()
+        .bucket("photos")
+        .key("app/copied.txt")
+        .copy_source("photos/app/one.txt")
+        .send()
+        .await
+        .unwrap();
 
     // ListObjects must carry a prefix inside the scope. The SDK percent-encodes `/` in the
     // query string, which is the canonical SigV4 form the server expects.
@@ -759,7 +1071,10 @@ async fn scoped_key_is_confined_to_its_prefix() {
         .await
         .unwrap();
     let keys: Vec<_> = listed.contents().iter().filter_map(|o| o.key()).collect();
-    assert_eq!(keys, ["app/nested/two.txt", "app/one.txt"]);
+    assert_eq!(
+        keys,
+        ["app/copied.txt", "app/nested/two.txt", "app/one.txt"]
+    );
     let narrower = app
         .list_objects_v2()
         .bucket("photos")
