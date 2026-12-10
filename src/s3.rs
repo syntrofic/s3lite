@@ -60,6 +60,7 @@ const UNSUPPORTED_SUBRESOURCES: [&str; 26] = [
 pub struct App {
     pub config: Config,
     pub store: Arc<Store>,
+    pub metrics: crate::metrics::Metrics,
 }
 
 pub struct S3Error {
@@ -153,6 +154,11 @@ fn body_error(error: BodyError) -> S3Error {
             400,
             "BadDigest",
             "The Content-MD5 you specified did not match what we received.",
+        ),
+        BodyError::ChecksumMismatch => fail(
+            400,
+            "BadDigest",
+            "A checksum you specified did not match what we received.",
         ),
         BodyError::ChunkSignature => fail(
             403,
@@ -301,6 +307,16 @@ pub async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
     } else {
         route(&app, request, &request_id, origin.as_deref()).await
     };
+    let status = response.status().as_u16();
+    let response_bytes = response
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    if method != Method::HEAD {
+        app.metrics.request(status, response_bytes);
+    }
     let headers = response.headers_mut();
     headers.insert(
         "x-amz-request-id",
@@ -387,6 +403,32 @@ async fn route(app: &App, request: Request, request_id: &str, origin: Option<&st
             Err(fail(403, "AccessDenied", "Access Denied"))
         }
         Ok(verified) => {
+            if raw_path == "/metrics" {
+                let result = (|| -> Result<Response> {
+                    if !app.config.metrics_enabled {
+                        return Err(fail(404, "NotFound", "Metrics are disabled."));
+                    }
+                    if ctx.method != Method::GET {
+                        return Err(fail(405, "MethodNotAllowed", "Use GET for metrics."));
+                    }
+                    if app.config.read_only.contains(&verified.access_key)
+                        || app.config.scopes.contains_key(&verified.access_key)
+                    {
+                        return Err(fail(403, "AccessDenied", "Administrator key required."));
+                    }
+                    Ok((
+                        [(
+                            header::CONTENT_TYPE,
+                            "text/plain; version=0.0.4; charset=utf-8",
+                        )],
+                        app.metrics.render(&app.store),
+                    )
+                        .into_response())
+                })();
+                return result.unwrap_or_else(|error| {
+                    error_response(&ctx.request_id, &ctx.resource(), head, error)
+                });
+            }
             tracing::debug!(payload = %if verified.payload.len() == 64 { "sha256" } else { verified.payload.as_str() }, "Authenticated request");
             let intake = Intake::new(
                 &verified.payload,
@@ -989,6 +1031,7 @@ async fn put_object(app: &App, ctx: &Ctx<'_>, body: Body, intake: Intake) -> Res
         .into_file(body, temp.path())
         .await
         .map_err(body_error)?;
+    app.metrics.uploaded(received.size);
     let store = Arc::clone(&app.store);
     let (bucket, key) = (ctx.bucket.clone(), ctx.key.clone());
     let path = temp.release();
@@ -1002,6 +1045,7 @@ async fn put_object(app: &App, ctx: &Ctx<'_>, body: Body, intake: Intake) -> Res
                 size: received.size,
                 etag,
                 sha256: hex::encode(received.sha256),
+                checksums: received.checksums,
             },
             stored,
         )
@@ -1014,6 +1058,13 @@ async fn put_object(app: &App, ctx: &Ctx<'_>, body: Body, intake: Intake) -> Res
         header::ETAG,
         HeaderValue::from_str(&quoted(&meta.etag)).map_err(internal)?,
     );
+    for (name, algorithm) in crate::checksum::HEADERS {
+        if let Some(value) = meta.checksums.get(algorithm) {
+            response
+                .headers_mut()
+                .insert(name, HeaderValue::from_str(value).map_err(internal)?);
+        }
+    }
     Ok(response)
 }
 
@@ -1088,6 +1139,11 @@ fn object_headers(response: &mut Response, meta: &Meta, ctx: &Ctx<'_>) -> Result
     }
     for (name, value) in &meta.attributes.user {
         put(headers, &format!("x-amz-meta-{name}"), value)?;
+    }
+    for (name, algorithm) in crate::checksum::HEADERS {
+        if let Some(value) = meta.checksums.get(algorithm) {
+            put(headers, name, value)?;
+        }
     }
     for (parameter, name) in [
         ("response-content-type", "content-type"),
@@ -1196,6 +1252,11 @@ async fn get_object(app: &App, ctx: &Ctx<'_>, head: bool) -> Result<Response> {
             .body(body)
             .map_err(internal)?;
         object_headers(&mut response, &meta, ctx)?;
+        if range.is_some() {
+            for (name, _) in crate::checksum::HEADERS {
+                response.headers_mut().remove(name);
+            }
+        }
         response
             .headers_mut()
             .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
@@ -1347,6 +1408,7 @@ async fn upload_part(app: &App, ctx: &Ctx<'_>, body: Body, intake: Intake) -> Re
         .into_file(body, temp.path())
         .await
         .map_err(body_error)?;
+    app.metrics.uploaded(received.size);
     if received.size > MAX_PART_BYTES {
         return Err(fail(
             400,
@@ -1369,6 +1431,7 @@ async fn upload_part(app: &App, ctx: &Ctx<'_>, body: Body, intake: Intake) -> Re
                 size: received.size,
                 etag,
                 sha256: hex::encode(received.sha256),
+                checksums: received.checksums,
             },
         )
     })
@@ -1380,6 +1443,13 @@ async fn upload_part(app: &App, ctx: &Ctx<'_>, body: Body, intake: Intake) -> Re
         header::ETAG,
         HeaderValue::from_str(&quoted(&part.etag)).map_err(internal)?,
     );
+    for (name, algorithm) in crate::checksum::HEADERS {
+        if let Some(value) = part.checksums.get(algorithm) {
+            response
+                .headers_mut()
+                .insert(name, HeaderValue::from_str(value).map_err(internal)?);
+        }
+    }
     Ok(response)
 }
 
@@ -1431,8 +1501,13 @@ fn list_parts(app: &App, ctx: &Ctx<'_>) -> Result<Response> {
             .field("PartNumber", part.number)
             .field("LastModified", iso(part.modified_ms))
             .field("ETag", quoted(&part.etag))
-            .field("Size", part.size)
-            .close("Part");
+            .field("Size", part.size);
+        for (_name, algorithm) in crate::checksum::HEADERS {
+            if let Some(value) = part.checksums.get(algorithm) {
+                out.field(&format!("Checksum{algorithm}"), value);
+            }
+        }
+        out.close("Part");
     }
     let _ = upload;
     Ok(xml_response(StatusCode::OK, out.finish("ListPartsResult")))
@@ -1493,6 +1568,11 @@ async fn complete_upload(app: &App, ctx: &Ctx<'_>, body: Body, intake: Intake) -
     .field("Bucket", &ctx.bucket)
     .field("Key", &ctx.key)
     .field("ETag", quoted(&meta.etag));
+    for (_name, algorithm) in crate::checksum::HEADERS {
+        if let Some(value) = meta.checksums.get(algorithm) {
+            out.field(&format!("Checksum{algorithm}"), value);
+        }
+    }
     Ok(xml_response(
         StatusCode::OK,
         out.finish("CompleteMultipartUploadResult"),

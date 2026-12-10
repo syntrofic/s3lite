@@ -26,6 +26,7 @@ jobs:
           cargo build --locked
           bash tests/awscli.sh
           bash tests/crash.sh target/debug/s3lite
+          bash tests/metrics.sh target/debug/s3lite
 
   docker:
     runs-on: ubuntu-latest

@@ -9,7 +9,7 @@
 //! Every version is written to a fresh data file and published by atomically
 //! renaming its metadata, so readers never observe a partially written object.
 
-use crate::sigv4::sha256_hex;
+use crate::{checksum, sigv4::sha256_hex};
 use anyhow::{Context, Result};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,8 @@ pub struct Meta {
     pub etag: String,
     #[serde(default)]
     pub sha256: Option<String>,
+    #[serde(default)]
+    pub checksums: BTreeMap<String, String>,
     pub modified_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_ms: Option<i64>,
@@ -105,6 +107,8 @@ pub struct Part {
     pub size: u64,
     #[serde(default)]
     pub sha256: Option<String>,
+    #[serde(default)]
+    pub checksums: BTreeMap<String, String>,
     pub modified_ms: i64,
     file: String,
 }
@@ -116,6 +120,7 @@ pub struct Written {
     /// Hex MD5 of the content.
     pub etag: String,
     pub sha256: String,
+    pub checksums: BTreeMap<String, String>,
 }
 
 pub struct Store {
@@ -221,6 +226,30 @@ impl Store {
         self.root
             .join(".tmp")
             .join(uuid::Uuid::new_v4().to_string())
+    }
+
+    pub fn object_counts(&self) -> (usize, u64, usize, u64) {
+        let index = self.index.read().expect("Index lock");
+        let mut objects = 0;
+        let mut bytes = 0;
+        for bucket in index.values() {
+            objects += bucket.objects.len();
+            bytes += bucket.objects.values().map(|meta| meta.size).sum::<u64>();
+        }
+        let deleted = self.deleted.read().expect("Deleted lock");
+        let mut deleted_objects = 0;
+        let mut deleted_bytes = 0;
+        for bucket in deleted.values() {
+            deleted_objects += bucket.len();
+            deleted_bytes += bucket.values().map(|meta| meta.size).sum::<u64>();
+        }
+        (objects, bytes, deleted_objects, deleted_bytes)
+    }
+
+    pub fn upload_count(&self) -> usize {
+        fs::read_dir(self.root.join(".uploads"))
+            .map(|entries| entries.filter_map(Result::ok).count())
+            .unwrap_or(0)
     }
 
     pub fn buckets(&self) -> Vec<(String, i64)> {
@@ -374,6 +403,7 @@ impl Store {
         let mut output = fs::File::create(temp)?;
         let mut md5 = Md5::new();
         let mut sha256 = Sha256::new();
+        let mut checksum_values = checksum::Checksums::default();
         let mut remaining = length;
         let mut buffer = vec![0; 256 * 1024];
         while remaining > 0 {
@@ -385,6 +415,7 @@ impl Store {
             output.write_all(&buffer[..read])?;
             md5.update(&buffer[..read]);
             sha256.update(&buffer[..read]);
+            checksum_values.update(&buffer[..read]);
             remaining -= read as u64;
         }
         output.sync_all()?;
@@ -393,6 +424,7 @@ impl Store {
             size: length,
             etag: hex::encode(md5.finalize()),
             sha256: hex::encode(sha256.finalize()),
+            checksums: checksum_values.finish(),
         })
     }
 
@@ -428,6 +460,7 @@ impl Store {
             size,
             etag,
             sha256,
+            checksums,
         } = written;
         let (shard, hash) = key_paths(key);
         let bucket_dir = self.root.join(bucket);
@@ -437,6 +470,7 @@ impl Store {
             size,
             etag,
             sha256: Some(sha256),
+            checksums,
             modified_ms: now_ms(),
             deleted_ms: None,
             attributes,
@@ -793,6 +827,7 @@ impl Store {
             size,
             etag,
             sha256,
+            checksums,
         } = written;
         let temp = temp.as_path();
         let result = (|| {
@@ -805,6 +840,7 @@ impl Store {
                 etag,
                 size,
                 sha256: Some(sha256),
+                checksums,
                 modified_ms: now_ms(),
                 file,
             };
@@ -894,6 +930,7 @@ impl Store {
         let temp = self.temp_path();
         let mut combined = Md5::new();
         let mut content_sha256 = Sha256::new();
+        let mut checksum_values = checksum::Checksums::default();
         let mut assemble = || -> Result<()> {
             let mut output = fs::File::create(&temp)?;
             let mut buffer = vec![0; 256 * 1024];
@@ -906,6 +943,7 @@ impl Store {
                     }
                     output.write_all(&buffer[..read])?;
                     content_sha256.update(&buffer[..read]);
+                    checksum_values.update(&buffer[..read]);
                 }
                 combined.update(hex::decode(&part.etag)?);
             }
@@ -925,6 +963,7 @@ impl Store {
                 size: total,
                 etag,
                 sha256: hex::encode(content_sha256.finalize()),
+                checksums: checksum_values.finish(),
             },
             upload.attributes,
         )?;
@@ -1021,6 +1060,8 @@ mod tests {
         fs::write(&temp, body).unwrap();
         let etag = hex::encode(Md5::digest(body));
         let sha256 = hex::encode(Sha256::digest(body));
+        let mut checksum_values = checksum::Checksums::default();
+        checksum_values.update(body);
         store
             .publish(
                 "photos",
@@ -1030,6 +1071,7 @@ mod tests {
                     size: body.len() as u64,
                     etag,
                     sha256,
+                    checksums: checksum_values.finish(),
                 },
                 Attributes::default(),
             )
@@ -1184,6 +1226,8 @@ mod tests {
             fs::write(&temp, &body).unwrap();
             let etag = hex::encode(Md5::digest(&body));
             let sha256 = hex::encode(Sha256::digest(&body));
+            let mut checksum_values = checksum::Checksums::default();
+            checksum_values.update(&body);
             store
                 .put_part(
                     "photos",
@@ -1195,6 +1239,7 @@ mod tests {
                         size: body.len() as u64,
                         etag: etag.clone(),
                         sha256,
+                        checksums: checksum_values.finish(),
                     },
                 )
                 .unwrap();

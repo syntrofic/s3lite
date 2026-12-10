@@ -34,6 +34,7 @@ pub struct Config {
     pub trash_days: u64,
     pub lifecycle: Vec<LifecycleRule>,
     pub maintenance_interval_secs: u64,
+    pub metrics_enabled: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -302,6 +303,7 @@ impl Config {
             trash_days: var("S3LITE_TRASH_DAYS", 0)?,
             lifecycle,
             maintenance_interval_secs: var("S3LITE_MAINTENANCE_INTERVAL_SECS", 3600)?,
+            metrics_enabled: var("S3LITE_METRICS", false)?,
         };
         ensure!(
             config.max_object_bytes > 0,

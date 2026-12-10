@@ -1,11 +1,17 @@
 //! Request body intake: plain, hashed and `aws-chunked` payloads.
 
-use crate::sigv4::{self, ChunkSigner};
+use crate::{
+    checksum,
+    sigv4::{self, ChunkSigner},
+};
 use axum::body::Body;
 use futures_util::TryStreamExt;
 use md5::{Digest, Md5};
 use sha2::Sha256;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio_util::io::StreamReader;
 
@@ -18,6 +24,7 @@ pub enum BodyError {
     ChunkSignature,
     IncompleteBody,
     Io,
+    ChecksumMismatch,
 }
 
 #[derive(Debug)]
@@ -25,6 +32,7 @@ pub struct Received {
     pub size: u64,
     pub md5: [u8; 16],
     pub sha256: [u8; 32],
+    pub checksums: BTreeMap<String, String>,
 }
 
 enum Mode {
@@ -36,6 +44,7 @@ pub struct Intake {
     mode: Mode,
     decoded_length: Option<u64>,
     content_md5: Option<String>,
+    expected_checksums: BTreeMap<String, String>,
     limit: u64,
 }
 
@@ -77,10 +86,15 @@ impl Intake {
         {
             return Err(BodyError::TooLarge);
         }
+        let expected_checksums = checksum::HEADERS
+            .iter()
+            .filter_map(|(name, _)| header(name).map(|value| ((*name).to_owned(), value)))
+            .collect();
         Ok(Self {
             mode,
             decoded_length,
             content_md5: header("content-md5"),
+            expected_checksums,
             limit,
         })
     }
@@ -91,6 +105,7 @@ impl Intake {
             mode: Mode::Plain { sha256: None },
             decoded_length: None,
             content_md5: None,
+            expected_checksums: BTreeMap::new(),
             limit,
         }
     }
@@ -136,7 +151,8 @@ impl Intake {
         let stream = body.into_data_stream().map_err(std::io::Error::other);
         let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, StreamReader::new(stream));
         let mut md5 = Md5::new();
-        let mut content_sha256 = Sha256::new();
+        let mut checksums = checksum::Checksums::default();
+        let mut expected_checksums = self.expected_checksums;
         let mut size = 0u64;
         match &self.mode {
             Mode::Plain { sha256 } => {
@@ -156,7 +172,7 @@ impl Intake {
                     }
                     let data = &buffer[..read];
                     md5.update(data);
-                    content_sha256.update(data);
+                    checksums.update(data);
                     if let Some(hasher) = &mut hasher {
                         hasher.update(data);
                     }
@@ -202,7 +218,7 @@ impl Intake {
                         }
                         let data = &buffer[..read];
                         md5.update(data);
-                        content_sha256.update(data);
+                        checksums.update(data);
                         if signer.is_some() {
                             hasher.update(data);
                         }
@@ -222,7 +238,19 @@ impl Intake {
                         // Optional trailing headers (checksums) end with an empty line or EOF.
                         loop {
                             match read_line_or_eof(&mut reader).await? {
-                                Some(line) if !line.is_empty() => continue,
+                                Some(line) if !line.is_empty() => {
+                                    if let Some((name, value)) = line.split_once(':') {
+                                        let name = name.trim().to_ascii_lowercase();
+                                        if checksum::HEADERS
+                                            .iter()
+                                            .any(|(header, _)| *header == name)
+                                        {
+                                            expected_checksums
+                                                .insert(name, value.trim().to_owned());
+                                        }
+                                    }
+                                    continue;
+                                }
                                 _ => break,
                             }
                         }
@@ -248,10 +276,19 @@ impl Intake {
                 return Err(BodyError::BadDigest);
             }
         }
+        let checksum_values = checksums.finish();
+        if !checksum::matches(&expected_checksums, &checksum_values) {
+            return Err(BodyError::ChecksumMismatch);
+        }
+        let sha256 = checksum::decode(&checksum_values["SHA256"])
+            .expect("SHA-256 checksum is present")
+            .try_into()
+            .expect("SHA-256 checksum is 32 bytes");
         Ok(Received {
             size,
             md5,
-            sha256: content_sha256.finalize().into(),
+            sha256,
+            checksums: checksum_values,
         })
     }
 }
@@ -404,6 +441,24 @@ mod tests {
                 .await
                 .unwrap_err(),
             BodyError::IncompleteBody
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_checksum_mismatch() {
+        let intake = Intake::new(
+            sigv4::UNSIGNED,
+            &signer(),
+            |name| (name == "x-amz-checksum-crc32").then(|| "AAAAAA==".to_owned()),
+            u64::MAX,
+        )
+        .unwrap();
+        assert_eq!(
+            intake
+                .into_memory(Body::from("hello world"))
+                .await
+                .unwrap_err(),
+            BodyError::ChecksumMismatch
         );
     }
 

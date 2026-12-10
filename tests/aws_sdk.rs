@@ -5,7 +5,7 @@ use aws_sdk_s3::{
     config::{BehaviorVersion, Credentials, Region},
     presigning::PresigningConfig,
     primitives::ByteStream,
-    types::{CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier},
+    types::{ChecksumMode, CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier},
 };
 use std::{
     net::TcpListener,
@@ -892,6 +892,46 @@ async fn trash_can_be_listed_restored_and_purged() {
             .await
             .is_err()
     );
+    drop(server);
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checksum_headers_are_validated_and_returned() {
+    let data = temp_dir();
+    let port = free_port();
+    let server = start(&data, port);
+    let s3 = client(server.port, SECRET);
+    let put = s3
+        .put_object()
+        .bucket("photos")
+        .key("checksum.txt")
+        .checksum_crc32("DUoRhQ==")
+        .body(ByteStream::from_static(b"hello world"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.checksum_crc32(), Some("DUoRhQ=="));
+    let head = s3
+        .head_object()
+        .bucket("photos")
+        .key("checksum.txt")
+        .checksum_mode(ChecksumMode::Enabled)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.checksum_crc32(), Some("DUoRhQ=="));
+    assert!(head.checksum_sha256().is_some());
+    let error = s3
+        .put_object()
+        .bucket("photos")
+        .key("bad-checksum.txt")
+        .checksum_crc32("AAAAAA==")
+        .body(ByteStream::from_static(b"hello world"))
+        .send()
+        .await
+        .unwrap_err();
+    assert_eq!(error.into_service_error().meta().code(), Some("BadDigest"));
     drop(server);
     std::fs::remove_dir_all(data).unwrap();
 }
