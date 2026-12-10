@@ -7,6 +7,13 @@ use std::{
     str::FromStr,
 };
 
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct LifecycleRule {
+    pub bucket: String,
+    pub prefix: String,
+    pub expire_days: u64,
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub listen: SocketAddr,
@@ -23,6 +30,10 @@ pub struct Config {
     pub cors_origins: Vec<String>,
     pub max_object_bytes: u64,
     pub min_part_bytes: u64,
+    /// Soft-delete retention in days. Zero disables the trash.
+    pub trash_days: u64,
+    pub lifecycle: Vec<LifecycleRule>,
+    pub maintenance_interval_secs: u64,
 }
 
 impl std::fmt::Debug for Config {
@@ -36,6 +47,8 @@ impl std::fmt::Debug for Config {
             .field("scoped_keys", &self.scopes.len())
             .field("buckets", &self.buckets)
             .field("public_buckets", &self.public_buckets)
+            .field("trash_days", &self.trash_days)
+            .field("lifecycle_rules", &self.lifecycle.len())
             .finish_non_exhaustive()
     }
 }
@@ -255,6 +268,25 @@ impl Config {
         for bucket in buckets.iter().chain(&public_buckets) {
             ensure!(valid_bucket(bucket), "Invalid bucket name in configuration");
         }
+        let lifecycle = match env::var_os("S3LITE_LIFECYCLE_FILE") {
+            Some(path) => {
+                let text = std::fs::read_to_string(&path).context("Read S3LITE_LIFECYCLE_FILE")?;
+                let rules: Vec<LifecycleRule> =
+                    serde_json::from_str(&text).context("Parse S3LITE_LIFECYCLE_FILE")?;
+                for rule in &rules {
+                    ensure!(
+                        valid_bucket(&rule.bucket),
+                        "Invalid bucket name in lifecycle rule"
+                    );
+                    ensure!(
+                        rule.expire_days > 0,
+                        "Lifecycle expire_days must be positive"
+                    );
+                }
+                rules
+            }
+            None => Vec::new(),
+        };
         let config = Self {
             listen: var("S3LITE_LISTEN", "127.0.0.1:9000".parse().unwrap())?,
             data: PathBuf::from(env::var_os("S3LITE_DATA").unwrap_or_else(|| "data".into())),
@@ -267,10 +299,17 @@ impl Config {
             cors_origins: list("S3LITE_CORS_ORIGINS"),
             max_object_bytes: var("S3LITE_MAX_OBJECT_BYTES", 5 * 1024 * 1024 * 1024)?,
             min_part_bytes: var("S3LITE_MIN_PART_BYTES", 5 * 1024 * 1024)?,
+            trash_days: var("S3LITE_TRASH_DAYS", 0)?,
+            lifecycle,
+            maintenance_interval_secs: var("S3LITE_MAINTENANCE_INTERVAL_SECS", 3600)?,
         };
         ensure!(
             config.max_object_bytes > 0,
             "S3LITE_MAX_OBJECT_BYTES must be positive"
+        );
+        ensure!(
+            config.maintenance_interval_secs > 0,
+            "S3LITE_MAINTENANCE_INTERVAL_SECS must be positive"
         );
         Ok(config)
     }

@@ -102,6 +102,17 @@ fn store_error(error: anyhow::Error) -> S3Error {
             "NoSuchUpload",
             "The specified multipart upload does not exist.",
         ),
+        Some(StoreError::NoSuchKey) => fail(404, "NoSuchKey", "The specified key does not exist."),
+        Some(StoreError::KeyExists) => fail(
+            409,
+            "PreconditionFailed",
+            "An active object already exists at the restore destination.",
+        ),
+        Some(StoreError::InvalidRange) => fail(
+            416,
+            "InvalidRange",
+            "The requested range is not satisfiable.",
+        ),
         Some(StoreError::InvalidPart) => fail(
             400,
             "InvalidPart",
@@ -408,10 +419,26 @@ fn scope_allows(app: &App, access_key: &str, ctx: &Ctx<'_>) -> bool {
     if ctx.bucket.is_empty() {
         return false;
     }
-    if !ctx.key.is_empty() {
-        return scopes
+    if !ctx.key.is_empty()
+        && !scopes
             .iter()
-            .any(|scope| scope.covers(&ctx.bucket, &ctx.key));
+            .any(|scope| scope.covers(&ctx.bucket, &ctx.key))
+    {
+        return false;
+    }
+    if ctx.method == Method::PUT
+        && ctx.headers.contains_key("x-amz-copy-source")
+        && !copy_source(ctx)
+            .is_ok_and(|(bucket, key)| scopes.iter().any(|scope| scope.covers(&bucket, &key)))
+    {
+        return false;
+    }
+    if !ctx.key.is_empty() {
+        return true;
+    }
+    if ctx.method == Method::GET && ctx.has("uploads") {
+        let prefix = ctx.query("prefix").unwrap_or_default();
+        return scopes.iter().any(|scope| scope.covers(&ctx.bucket, prefix));
     }
     let listing =
         ctx.method == Method::GET && !UNSCOPED_BUCKET_QUERIES.iter().any(|name| ctx.has(name));
@@ -494,11 +521,9 @@ async fn dispatch(app: &App, ctx: &Ctx<'_>, body: Body, intake: Intake) -> Resul
         return Err(fail(400, "KeyTooLongError", "Your key is too long."));
     }
     match ctx.method {
-        Method::PUT if ctx.headers.contains_key("x-amz-copy-source") => Err(fail(
-            501,
-            "NotImplemented",
-            "CopyObject is not implemented.",
-        )),
+        Method::PUT if ctx.headers.contains_key("x-amz-copy-source") && !ctx.has("uploadId") => {
+            copy_object(app, ctx).await
+        }
         Method::PUT if ctx.has("uploadId") => upload_part(app, ctx, body, intake).await,
         Method::PUT => put_object(app, ctx, body, intake).await,
         Method::GET if ctx.has("uploadId") => list_parts(app, ctx),
@@ -595,11 +620,7 @@ async fn bucket_request(app: &App, ctx: &Ctx<'_>, body: Body, intake: Intake) ->
                 ),
             ))
         }
-        Method::GET if ctx.has("uploads") => Err(fail(
-            501,
-            "NotImplemented",
-            "ListMultipartUploads is not implemented.",
-        )),
+        Method::GET if ctx.has("uploads") => list_multipart_uploads(app, ctx),
         Method::GET => list_objects(app, ctx),
         Method::POST if ctx.has("delete") => delete_objects(app, ctx, body, intake).await,
         _ => Err(fail(
@@ -608,6 +629,145 @@ async fn bucket_request(app: &App, ctx: &Ctx<'_>, body: Body, intake: Intake) ->
             "The specified method is not allowed against this resource.",
         )),
     }
+}
+
+fn copy_source(ctx: &Ctx<'_>) -> Result<(String, String)> {
+    let raw = ctx
+        .header("x-amz-copy-source")
+        .ok_or_else(|| fail(400, "InvalidArgument", "Copy source is required."))?;
+    let (path, query) = raw.split_once('?').unwrap_or((&raw, ""));
+    if let Some(version) = sigv4::query_pairs(query)
+        .into_iter()
+        .find(|(name, _)| name == "versionId")
+        .map(|(_, value)| value)
+        && version != "null"
+    {
+        return Err(fail(400, "InvalidArgument", "Versioning is not supported."));
+    }
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let (bucket, key) = path
+        .split_once('/')
+        .ok_or_else(|| fail(400, "InvalidArgument", "Copy source must be bucket/key."))?;
+    let bucket = sigv4::decode(bucket);
+    let key = sigv4::decode(key);
+    if !valid_bucket(&bucket) || key.is_empty() || key.len() > MAX_KEY_BYTES {
+        return Err(fail(400, "InvalidArgument", "Invalid copy source."));
+    }
+    Ok((bucket, key))
+}
+
+fn copy_range(value: Option<&str>) -> Result<Option<(u64, u64)>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let value = value
+        .strip_prefix("bytes=")
+        .ok_or_else(|| fail(400, "InvalidArgument", "Invalid copy source range."))?;
+    let (start, end) = value
+        .split_once('-')
+        .ok_or_else(|| fail(400, "InvalidArgument", "Invalid copy source range."))?;
+    let start: u64 = start
+        .parse()
+        .map_err(|_| fail(400, "InvalidArgument", "Invalid copy source range."))?;
+    let end: u64 = end
+        .parse()
+        .map_err(|_| fail(400, "InvalidArgument", "Invalid copy source range."))?;
+    if start > end {
+        return Err(fail(400, "InvalidArgument", "Invalid copy source range."));
+    }
+    Ok(Some((start, end)))
+}
+
+async fn copy_object(app: &App, ctx: &Ctx<'_>) -> Result<Response> {
+    let (source_bucket, source_key) = copy_source(ctx)?;
+    let source = app
+        .store
+        .head(&source_bucket, &source_key)
+        .map_err(store_error)?
+        .ok_or_else(|| fail(404, "NoSuchKey", "The specified key does not exist."))?;
+    let directive = ctx
+        .header("x-amz-metadata-directive")
+        .unwrap_or_else(|| "COPY".to_owned());
+    let stored = match directive.as_str() {
+        "COPY" => source.attributes.clone(),
+        "REPLACE" => attributes(ctx)?,
+        _ => {
+            return Err(fail(400, "InvalidArgument", "Unknown metadata directive."));
+        }
+    };
+    let store = Arc::clone(&app.store);
+    let (destination_bucket, destination_key) = (ctx.bucket.clone(), ctx.key.clone());
+    let meta = tokio::task::spawn_blocking(move || {
+        store.copy_object(
+            &source_bucket,
+            &source_key,
+            &destination_bucket,
+            &destination_key,
+            stored,
+        )
+    })
+    .await
+    .map_err(internal)?
+    .map_err(store_error)?;
+    let mut out = Writer::new("CopyObjectResult");
+    out.field("ETag", quoted(&meta.etag))
+        .field("LastModified", iso(source.modified_ms));
+    Ok(xml_response(StatusCode::OK, out.finish("CopyObjectResult")))
+}
+
+fn list_multipart_uploads(app: &App, ctx: &Ctx<'_>) -> Result<Response> {
+    if !app.store.has_bucket(&ctx.bucket) {
+        return Err(fail(
+            404,
+            "NoSuchBucket",
+            "The specified bucket does not exist.",
+        ));
+    }
+    let prefix = ctx.query("prefix").unwrap_or_default();
+    let max: usize = ctx
+        .query("max-uploads")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1000)
+        .clamp(0, 1000);
+    let key_marker = ctx.query("key-marker").filter(|value| !value.is_empty());
+    let id_marker = ctx
+        .query("upload-id-marker")
+        .filter(|value| !value.is_empty());
+    let mut uploads = app
+        .store
+        .list_uploads(&ctx.bucket, prefix, key_marker, id_marker, max + 1)
+        .map_err(store_error)?;
+    let truncated = uploads.len() > max;
+    uploads.truncate(max);
+    let mut out = Writer::new("ListMultipartUploadsResult");
+    out.field("Bucket", &ctx.bucket)
+        .field("KeyMarker", key_marker.unwrap_or_default())
+        .field("UploadIdMarker", id_marker.unwrap_or_default())
+        .field("MaxUploads", max)
+        .field("IsTruncated", truncated);
+    if let Some((id, upload)) = uploads.last() {
+        out.field("NextKeyMarker", &upload.key)
+            .field("NextUploadIdMarker", id);
+    }
+    for (id, upload) in uploads {
+        out.open("Upload")
+            .field("Key", &upload.key)
+            .field("UploadId", id)
+            .field("Initiated", iso(upload.initiated_ms));
+        out.open("Initiator")
+            .field("ID", "s3lite")
+            .field("DisplayName", "s3lite")
+            .close("Initiator");
+        out.open("Owner")
+            .field("ID", "s3lite")
+            .field("DisplayName", "s3lite")
+            .close("Owner");
+        out.field("StorageClass", "STANDARD").close("Upload");
+    }
+    Ok(xml_response(
+        StatusCode::OK,
+        out.finish("ListMultipartUploadsResult"),
+    ))
 }
 
 fn token_encode(kind: char, value: &str) -> String {
@@ -1136,13 +1296,6 @@ fn create_upload(app: &App, ctx: &Ctx<'_>) -> Result<Response> {
 }
 
 async fn upload_part(app: &App, ctx: &Ctx<'_>, body: Body, intake: Intake) -> Result<Response> {
-    if ctx.headers.contains_key("x-amz-copy-source") {
-        return Err(fail(
-            501,
-            "NotImplemented",
-            "UploadPartCopy is not implemented.",
-        ));
-    }
     let number: u32 = ctx
         .query("partNumber")
         .and_then(|value| value.parse().ok())
@@ -1158,6 +1311,37 @@ async fn upload_part(app: &App, ctx: &Ctx<'_>, body: Body, intake: Intake) -> Re
     app.store
         .upload(&ctx.bucket, &ctx.key, &id)
         .map_err(store_error)?;
+    if ctx.headers.contains_key("x-amz-copy-source") {
+        let (source_bucket, source_key) = copy_source(ctx)?;
+        let source = app
+            .store
+            .head(&source_bucket, &source_key)
+            .map_err(store_error)?
+            .ok_or_else(|| fail(404, "NoSuchKey", "The specified key does not exist."))?;
+        let range = copy_range(ctx.header("x-amz-copy-source-range").as_deref())?;
+        let store = Arc::clone(&app.store);
+        let (bucket, key) = (ctx.bucket.clone(), ctx.key.clone());
+        let temp = temp_guard(store.temp_path());
+        let copy_temp = temp.path().to_owned();
+        let written = tokio::task::spawn_blocking(move || {
+            store.copy_to_temp(&source_bucket, &source_key, &copy_temp, range)
+        })
+        .await
+        .map_err(internal)?
+        .map_err(store_error)?;
+        temp.release();
+        let store = Arc::clone(&app.store);
+        let part = tokio::task::spawn_blocking(move || {
+            store.put_part(&bucket, &key, &id, number, written)
+        })
+        .await
+        .map_err(internal)?
+        .map_err(store_error)?;
+        let mut out = Writer::new("CopyPartResult");
+        out.field("ETag", quoted(&part.etag))
+            .field("LastModified", iso(source.modified_ms));
+        return Ok(xml_response(StatusCode::OK, out.finish("CopyPartResult")));
+    }
     let temp = temp_guard(app.store.temp_path());
     let received = intake
         .into_file(body, temp.path())

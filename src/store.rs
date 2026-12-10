@@ -17,7 +17,7 @@ use sha2::Sha256;
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     ops::Bound,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
@@ -45,6 +45,8 @@ pub struct Meta {
     #[serde(default)]
     pub sha256: Option<String>,
     pub modified_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_ms: Option<i64>,
     #[serde(flatten)]
     pub attributes: Attributes,
     pub(crate) data: String,
@@ -55,10 +57,13 @@ pub enum StoreError {
     NoSuchBucket,
     BucketNotEmpty,
     NoSuchUpload,
+    NoSuchKey,
+    InvalidRange,
     InvalidPart,
     InvalidPartOrder,
     EntityTooSmall,
     EntityTooLarge,
+    KeyExists,
 }
 
 impl std::fmt::Display for StoreError {
@@ -72,6 +77,8 @@ struct Bucket {
     created_ms: i64,
     objects: BTreeMap<String, Arc<Meta>>,
 }
+
+type BucketObjects = BTreeMap<String, Arc<Meta>>;
 
 pub enum Entry {
     Object(Arc<Meta>),
@@ -114,8 +121,11 @@ pub struct Written {
 pub struct Store {
     root: PathBuf,
     index: RwLock<BTreeMap<String, Bucket>>,
+    /// Soft-deleted objects, grouped by bucket then key.
+    deleted: RwLock<BTreeMap<String, BTreeMap<String, Arc<Meta>>>>,
     /// Serialises metadata publication so the disk and the index agree on the latest version.
     writes: Mutex<()>,
+    trash_days: u64,
 }
 
 pub fn now_ms() -> i64 {
@@ -152,7 +162,12 @@ fn is_missing(error: &std::io::Error) -> bool {
 }
 
 impl Store {
+    #[cfg(test)]
     pub fn open(root: &Path) -> Result<Self> {
+        Self::open_with_trash(root, 0)
+    }
+
+    pub fn open_with_trash(root: &Path, trash_days: u64) -> Result<Self> {
         fs::create_dir_all(root).context("Create data directory")?;
         let root = root.canonicalize()?;
         let tmp = root.join(".tmp");
@@ -162,6 +177,7 @@ impl Store {
         fs::create_dir_all(&tmp)?;
         fs::create_dir_all(root.join(".uploads"))?;
         let mut buckets = BTreeMap::new();
+        let mut deleted = BTreeMap::new();
         for entry in fs::read_dir(&root)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -177,18 +193,27 @@ impl Store {
                 .ok()
                 .and_then(|value| value["created_ms"].as_i64())
                 .unwrap_or_else(now_ms);
+            let (objects, removed) = load_bucket(&entry.path())?;
+            for (key, meta) in &removed {
+                deleted
+                    .entry(name.clone())
+                    .or_insert_with(BTreeMap::new)
+                    .insert(key.clone(), Arc::clone(meta));
+            }
             buckets.insert(
                 name,
                 Bucket {
                     created_ms,
-                    objects: load_bucket(&entry.path())?,
+                    objects,
                 },
             );
         }
         Ok(Self {
             root,
             index: RwLock::new(buckets),
+            deleted: RwLock::new(deleted),
             writes: Mutex::new(()),
+            trash_days,
         })
     }
 
@@ -244,10 +269,20 @@ impl Store {
                 return Err(StoreError::BucketNotEmpty.into());
             }
         }
+        if self
+            .deleted
+            .read()
+            .expect("Deleted lock")
+            .get(bucket)
+            .is_some_and(|objects| !objects.is_empty())
+        {
+            return Err(StoreError::BucketNotEmpty.into());
+        }
         if self.uploads_for(bucket)? {
             return Err(StoreError::BucketNotEmpty.into());
         }
         self.index.write().expect("Index lock").remove(bucket);
+        self.deleted.write().expect("Deleted lock").remove(bucket);
         fs::remove_dir_all(self.root.join(bucket))?;
         Ok(())
     }
@@ -265,6 +300,45 @@ impl Store {
         Ok(false)
     }
 
+    pub fn list_uploads(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        after_key: Option<&str>,
+        after_id: Option<&str>,
+        max: usize,
+    ) -> Result<Vec<(String, Upload)>> {
+        let mut uploads = Vec::new();
+        for entry in fs::read_dir(self.root.join(".uploads"))? {
+            let entry = entry?;
+            let id = entry.file_name().to_string_lossy().into_owned();
+            let raw = match fs::read(entry.path().join("upload.json")) {
+                Ok(raw) => raw,
+                Err(_) => continue,
+            };
+            let upload: Upload = match serde_json::from_slice(&raw) {
+                Ok(upload) => upload,
+                Err(_) => continue,
+            };
+            if upload.bucket != bucket || !upload.key.starts_with(prefix) {
+                continue;
+            }
+            if let Some(after_key) = after_key
+                && (upload.key.as_str() < after_key
+                    || (upload.key.as_str() == after_key
+                        && after_id.is_some_and(|after_id| id.as_str() <= after_id)))
+            {
+                continue;
+            }
+            uploads.push((id, upload));
+        }
+        uploads.sort_by(|(left_id, left), (right_id, right)| {
+            left.key.cmp(&right.key).then(left_id.cmp(right_id))
+        });
+        uploads.truncate(max);
+        Ok(uploads)
+    }
+
     pub fn head(&self, bucket: &str, key: &str) -> Result<Option<Arc<Meta>>> {
         let index = self.index.read().expect("Index lock");
         let found = index.get(bucket).ok_or(StoreError::NoSuchBucket)?;
@@ -273,6 +347,72 @@ impl Store {
 
     pub fn data_path(&self, bucket: &str, meta: &Meta) -> PathBuf {
         self.root.join(bucket).join(&meta.data)
+    }
+
+    /// Copy an object or byte range into a fully written temporary file.
+    pub fn copy_to_temp(
+        &self,
+        source_bucket: &str,
+        source_key: &str,
+        temp: &Path,
+        range: Option<(u64, u64)>,
+    ) -> Result<Written> {
+        let meta = self
+            .head(source_bucket, source_key)?
+            .ok_or(StoreError::NoSuchKey)?;
+        let mut input = fs::File::open(self.data_path(source_bucket, &meta))?;
+        let (_, length) = match range {
+            Some((start, end)) => {
+                if start > end || end >= meta.size {
+                    return Err(StoreError::InvalidRange.into());
+                }
+                input.seek(SeekFrom::Start(start))?;
+                (start, end - start + 1)
+            }
+            None => (0, meta.size),
+        };
+        let mut output = fs::File::create(temp)?;
+        let mut md5 = Md5::new();
+        let mut sha256 = Sha256::new();
+        let mut remaining = length;
+        let mut buffer = vec![0; 256 * 1024];
+        while remaining > 0 {
+            let want = remaining.min(buffer.len() as u64) as usize;
+            let read = input.read(&mut buffer[..want])?;
+            if read == 0 {
+                anyhow::bail!("Source object ended before the requested range was copied");
+            }
+            output.write_all(&buffer[..read])?;
+            md5.update(&buffer[..read]);
+            sha256.update(&buffer[..read]);
+            remaining -= read as u64;
+        }
+        output.sync_all()?;
+        Ok(Written {
+            path: temp.to_owned(),
+            size: length,
+            etag: hex::encode(md5.finalize()),
+            sha256: hex::encode(sha256.finalize()),
+        })
+    }
+
+    pub fn copy_object(
+        &self,
+        source_bucket: &str,
+        source_key: &str,
+        destination_bucket: &str,
+        destination_key: &str,
+        attributes: Attributes,
+    ) -> Result<Arc<Meta>> {
+        let temp = self.temp_path();
+        let written = match self.copy_to_temp(source_bucket, source_key, &temp, None) {
+            Ok(written) => written,
+            Err(error) => {
+                let _ = fs::remove_file(temp);
+                return Err(error);
+            }
+        };
+        self.publish(destination_bucket, destination_key, written, attributes)
     }
 
     /// Publish a fully written and synced temporary file as the latest version of `key`.
@@ -298,6 +438,7 @@ impl Store {
             etag,
             sha256: Some(sha256),
             modified_ms: now_ms(),
+            deleted_ms: None,
             attributes,
             data,
         });
@@ -332,24 +473,223 @@ impl Store {
         Ok(meta)
     }
 
+    fn metadata_path(&self, bucket: &str, key: &str, extension: &str) -> PathBuf {
+        let (shard, hash) = key_paths(key);
+        self.root
+            .join(bucket)
+            .join(shard)
+            .join(format!("{hash}.{extension}"))
+    }
+
     /// Delete an object. Missing objects are not an error, as in S3.
+    /// When trash is enabled, the object is hidden from S3 and retained for offline restore.
     pub fn delete(&self, bucket: &str, key: &str) -> Result<()> {
         let _writes = self.writes.lock().expect("Write lock");
-        let removed = {
-            let mut index = self.index.write().expect("Index lock");
-            let found = index.get_mut(bucket).ok_or(StoreError::NoSuchBucket)?;
-            found.objects.remove(key)
+        let meta = self
+            .index
+            .read()
+            .expect("Index lock")
+            .get(bucket)
+            .ok_or(StoreError::NoSuchBucket)?
+            .objects
+            .get(key)
+            .cloned();
+        let Some(mut meta) = meta else {
+            return Ok(());
         };
-        if let Some(meta) = removed {
-            let (shard, hash) = key_paths(key);
-            let bucket_dir = self.root.join(bucket);
-            match fs::remove_file(bucket_dir.join(format!("{shard}/{hash}.json"))) {
-                Err(error) if !is_missing(&error) => return Err(error.into()),
-                _ => {}
+        let active_path = self.metadata_path(bucket, key, "json");
+        if self.trash_days > 0 {
+            let deleted_ms = now_ms();
+            Arc::make_mut(&mut meta).deleted_ms = Some(deleted_ms);
+            let trash_path = self.metadata_path(bucket, key, "trash");
+            write_json_atomic(&self.root.join(".tmp"), &trash_path, meta.as_ref())?;
+            if let Err(error) = fs::remove_file(&active_path) {
+                let _ = fs::remove_file(&trash_path);
+                return Err(error.into());
             }
-            let _ = fs::remove_file(bucket_dir.join(&meta.data));
+            self.index
+                .write()
+                .expect("Index lock")
+                .get_mut(bucket)
+                .expect("Bucket exists")
+                .objects
+                .remove(key);
+            self.deleted
+                .write()
+                .expect("Deleted lock")
+                .entry(bucket.to_owned())
+                .or_default()
+                .insert(key.to_owned(), meta);
+        } else {
+            self.delete_permanent_locked(bucket, key, meta)?;
         }
         Ok(())
+    }
+
+    fn delete_permanent_locked(&self, bucket: &str, key: &str, meta: Arc<Meta>) -> Result<()> {
+        let active_path = self.metadata_path(bucket, key, "json");
+        match fs::remove_file(&active_path) {
+            Err(error) if !is_missing(&error) => return Err(error.into()),
+            _ => {}
+        }
+        let _ = fs::remove_file(self.data_path(bucket, &meta));
+        self.index
+            .write()
+            .expect("Index lock")
+            .get_mut(bucket)
+            .expect("Bucket exists")
+            .objects
+            .remove(key);
+        Ok(())
+    }
+
+    /// Permanently delete an active object, bypassing the trash.
+    pub fn delete_permanent(&self, bucket: &str, key: &str) -> Result<()> {
+        let _writes = self.writes.lock().expect("Write lock");
+        let meta = self
+            .index
+            .read()
+            .expect("Index lock")
+            .get(bucket)
+            .ok_or(StoreError::NoSuchBucket)?
+            .objects
+            .get(key)
+            .cloned();
+        if let Some(meta) = meta {
+            self.delete_permanent_locked(bucket, key, meta)?;
+        }
+        Ok(())
+    }
+
+    /// Restore a soft-deleted object. Refuses to overwrite an active object.
+    pub fn restore(&self, bucket: &str, key: &str) -> Result<()> {
+        let _writes = self.writes.lock().expect("Write lock");
+        if self
+            .index
+            .read()
+            .expect("Index lock")
+            .get(bucket)
+            .is_some_and(|entry| entry.objects.contains_key(key))
+        {
+            return Err(StoreError::KeyExists.into());
+        }
+        let mut meta = self
+            .deleted
+            .read()
+            .expect("Deleted lock")
+            .get(bucket)
+            .and_then(|objects| objects.get(key))
+            .cloned()
+            .ok_or(StoreError::NoSuchKey)?;
+        Arc::make_mut(&mut meta).deleted_ms = None;
+        let active_path = self.metadata_path(bucket, key, "json");
+        let trash_path = self.metadata_path(bucket, key, "trash");
+        write_json_atomic(&self.root.join(".tmp"), &active_path, meta.as_ref())?;
+        if let Err(error) = fs::remove_file(&trash_path) {
+            let _ = fs::remove_file(&active_path);
+            return Err(error.into());
+        }
+        self.deleted
+            .write()
+            .expect("Deleted lock")
+            .get_mut(bucket)
+            .expect("Deleted bucket exists")
+            .remove(key);
+        self.index
+            .write()
+            .expect("Index lock")
+            .get_mut(bucket)
+            .expect("Bucket exists")
+            .objects
+            .insert(key.to_owned(), meta);
+        Ok(())
+    }
+
+    /// Permanently remove a soft-deleted object.
+    pub fn purge_deleted(&self, bucket: &str, key: &str) -> Result<()> {
+        let _writes = self.writes.lock().expect("Write lock");
+        let meta = self
+            .deleted
+            .read()
+            .expect("Deleted lock")
+            .get(bucket)
+            .and_then(|objects| objects.get(key))
+            .cloned()
+            .ok_or(StoreError::NoSuchKey)?;
+        let trash_path = self.metadata_path(bucket, key, "trash");
+        match fs::remove_file(&trash_path) {
+            Err(error) if !is_missing(&error) => return Err(error.into()),
+            _ => {}
+        }
+        let _ = fs::remove_file(self.data_path(bucket, &meta));
+        self.deleted
+            .write()
+            .expect("Deleted lock")
+            .get_mut(bucket)
+            .expect("Deleted bucket exists")
+            .remove(key);
+        Ok(())
+    }
+
+    pub fn list_deleted(&self, bucket: &str) -> Vec<(String, Arc<Meta>)> {
+        self.deleted
+            .read()
+            .expect("Deleted lock")
+            .get(bucket)
+            .map(|objects| {
+                objects
+                    .iter()
+                    .map(|(key, meta)| (key.clone(), Arc::clone(meta)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn expire_trash(&self, days: u64) -> Result<usize> {
+        if days == 0 {
+            return Ok(0);
+        }
+        let cutoff = now_ms() - (days as i128 * 24 * 3600 * 1000).min(i64::MAX as i128) as i64;
+        let expired: Vec<(String, String)> = self
+            .deleted
+            .read()
+            .expect("Deleted lock")
+            .iter()
+            .flat_map(|(bucket, objects)| {
+                objects
+                    .iter()
+                    .filter(|(_, meta)| meta.deleted_ms.is_some_and(|deleted| deleted < cutoff))
+                    .map(move |(key, _)| (bucket.clone(), key.clone()))
+            })
+            .collect();
+        let mut removed = 0;
+        for (bucket, key) in expired {
+            self.purge_deleted(&bucket, &key)?;
+            removed += 1;
+        }
+        Ok(removed)
+    }
+
+    pub fn expire_objects(&self, rules: &[crate::config::LifecycleRule]) -> Result<usize> {
+        let now = now_ms();
+        let mut expired = Vec::new();
+        for rule in rules {
+            let cutoff =
+                now - (rule.expire_days as i128 * 24 * 3600 * 1000).min(i64::MAX as i128) as i64;
+            if let Some(bucket) = self.index.read().expect("Index lock").get(&rule.bucket) {
+                for (key, meta) in &bucket.objects {
+                    if key.starts_with(&rule.prefix) && meta.modified_ms < cutoff {
+                        expired.push((rule.bucket.clone(), key.clone()));
+                    }
+                }
+            }
+        }
+        let mut removed = 0;
+        for (bucket, key) in expired {
+            self.delete_permanent(&bucket, &key)?;
+            removed += 1;
+        }
+        Ok(removed)
     }
 
     /// List keys after `after` (exclusive) with `prefix`, rolling keys up to common prefixes on `delimiter`.
@@ -619,8 +959,9 @@ fn read_part(dir: &Path, number: u32) -> Option<Part> {
         .and_then(|raw| serde_json::from_slice(&raw).ok())
 }
 
-fn load_bucket(dir: &Path) -> Result<BTreeMap<String, Arc<Meta>>> {
+fn load_bucket(dir: &Path) -> Result<(BucketObjects, BucketObjects)> {
     let mut objects = BTreeMap::new();
+    let mut deleted = BTreeMap::new();
     let mut referenced = HashSet::new();
     let mut data_files = Vec::new();
     for shard in fs::read_dir(dir)? {
@@ -630,23 +971,35 @@ fn load_bucket(dir: &Path) -> Result<BTreeMap<String, Arc<Meta>>> {
         }
         for file in fs::read_dir(shard.path())? {
             let path = file?.path();
-            match path.extension().and_then(|value| value.to_str()) {
-                Some("json") => {
-                    let meta: Meta = serde_json::from_slice(&fs::read(&path)?)
-                        .with_context(|| format!("Read object metadata {}", path.display()))?;
-                    if dir.join(&meta.data).is_file() {
-                        referenced.insert(dir.join(&meta.data));
-                        objects.insert(meta.key.clone(), Arc::new(meta));
-                    } else {
-                        anyhow::bail!(
-                            "Object metadata {} points to missing data {}; run s3lite fsck and restore from backup",
-                            path.display(),
-                            dir.join(&meta.data).display()
-                        );
-                    }
+            let extension = path.extension().and_then(|value| value.to_str());
+            if !matches!(extension, Some("json") | Some("trash")) {
+                if extension == Some("data") {
+                    data_files.push(path);
                 }
-                Some("data") => data_files.push(path),
-                _ => {}
+                continue;
+            }
+            let meta: Meta = serde_json::from_slice(&fs::read(&path)?)
+                .with_context(|| format!("Read object metadata {}", path.display()))?;
+            let data_path = dir.join(&meta.data);
+            if !data_path.is_file() {
+                anyhow::bail!(
+                    "Object metadata {} points to missing data {}; run s3lite fsck and restore from backup",
+                    path.display(),
+                    data_path.display()
+                );
+            }
+            referenced.insert(data_path);
+            if extension == Some("json") {
+                if deleted.remove(&meta.key).is_some() {
+                    let _ = fs::remove_file(path.with_extension("trash"));
+                }
+                objects.insert(meta.key.clone(), Arc::new(meta));
+            } else {
+                if objects.contains_key(&meta.key) {
+                    let _ = fs::remove_file(&path);
+                } else {
+                    deleted.insert(meta.key.clone(), Arc::new(meta));
+                }
             }
         }
     }
@@ -656,7 +1009,7 @@ fn load_bucket(dir: &Path) -> Result<BTreeMap<String, Arc<Meta>>> {
             let _ = fs::remove_file(path);
         }
     }
-    Ok(objects)
+    Ok((objects, deleted))
 }
 
 #[cfg(test)]
@@ -762,6 +1115,59 @@ mod tests {
         fs::remove_file(data).unwrap();
         let error = Store::open(root.path()).err().unwrap();
         assert!(error.to_string().contains("missing data"));
+    }
+
+    #[test]
+    fn trash_restore_and_expiry_work() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open_with_trash(root.path(), 1).unwrap();
+        store.create_bucket("photos").unwrap();
+        let meta = put(&store, "trash.jpg", b"recover");
+        store.delete("photos", "trash.jpg").unwrap();
+        assert!(store.head("photos", "trash.jpg").unwrap().is_none());
+        assert_eq!(store.list_deleted("photos").len(), 1);
+        store.restore("photos", "trash.jpg").unwrap();
+        assert_eq!(
+            store.head("photos", "trash.jpg").unwrap().unwrap().size,
+            meta.size
+        );
+        store.delete("photos", "trash.jpg").unwrap();
+        let trash_path = store.metadata_path("photos", "trash.jpg", "trash");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&trash_path).unwrap()).unwrap();
+        value["deleted_ms"] = serde_json::json!(0);
+        fs::write(&trash_path, serde_json::to_vec(&value).unwrap()).unwrap();
+        drop(store);
+        let store = Store::open_with_trash(root.path(), 1).unwrap();
+        assert_eq!(store.expire_trash(1).unwrap(), 1);
+        assert!(store.list_deleted("photos").is_empty());
+        assert!(!root.path().join("photos").join(&meta.data).exists());
+    }
+
+    #[test]
+    fn lifecycle_permanently_expires_matching_objects() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store.create_bucket("photos").unwrap();
+        put(&store, "tmp/old.jpg", b"old");
+        put(&store, "keep.jpg", b"keep");
+        let path = store.metadata_path("photos", "tmp/old.jpg", "json");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value["modified_ms"] = serde_json::json!(0);
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        drop(store);
+        let store = Store::open(root.path()).unwrap();
+        let removed = store
+            .expire_objects(&[crate::config::LifecycleRule {
+                bucket: "photos".to_owned(),
+                prefix: "tmp/".to_owned(),
+                expire_days: 1,
+            }])
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert!(store.head("photos", "tmp/old.jpg").unwrap().is_none());
+        assert!(store.head("photos", "keep.jpg").unwrap().is_some());
     }
 
     #[test]

@@ -18,6 +18,8 @@ pub struct Report {
     pub buckets: usize,
     pub objects: usize,
     pub bytes: u64,
+    pub deleted_objects: usize,
+    pub deleted_bytes: u64,
     pub orphan_data: usize,
     pub temp_files: usize,
     pub stale_uploads: usize,
@@ -44,6 +46,8 @@ pub struct BucketStats {
     pub objects: usize,
     pub bytes: u64,
     pub disk_bytes: u64,
+    pub deleted_objects: usize,
+    pub deleted_bytes: u64,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -52,6 +56,8 @@ pub struct Stats {
     pub objects: usize,
     pub bytes: u64,
     pub disk_bytes: u64,
+    pub deleted_objects: usize,
+    pub deleted_bytes: u64,
 }
 
 fn bucket_dirs(root: &Path) -> Result<Vec<(String, PathBuf)>> {
@@ -70,7 +76,7 @@ fn bucket_dirs(root: &Path) -> Result<Vec<(String, PathBuf)>> {
     Ok(buckets)
 }
 
-fn metadata_files(root: &Path) -> Result<Vec<(String, PathBuf)>> {
+fn metadata_files(root: &Path) -> Result<Vec<(String, PathBuf, bool)>> {
     let mut files = Vec::new();
     for (bucket, dir) in bucket_dirs(root)? {
         for shard in fs::read_dir(&dir)? {
@@ -80,8 +86,13 @@ fn metadata_files(root: &Path) -> Result<Vec<(String, PathBuf)>> {
             }
             for file in fs::read_dir(shard.path())? {
                 let file = file?;
-                if file.path().extension().and_then(|value| value.to_str()) == Some("json") {
-                    files.push((bucket.clone(), file.path()));
+                if matches!(
+                    file.path().extension().and_then(|value| value.to_str()),
+                    Some("json") | Some("trash")
+                ) {
+                    let deleted =
+                        file.path().extension().and_then(|value| value.to_str()) == Some("trash");
+                    files.push((bucket.clone(), file.path(), deleted));
                 }
             }
         }
@@ -130,11 +141,11 @@ pub fn check(root: &Path, deep: bool, fix: bool) -> Result<Report> {
     let files = metadata_files(root)?;
     report.buckets = files
         .iter()
-        .map(|(bucket, _)| bucket.clone())
+        .map(|(bucket, _, _)| bucket.clone())
         .collect::<BTreeSet<_>>()
         .len();
 
-    for (bucket, path) in files {
+    for (bucket, path, deleted) in files {
         let raw = match fs::read(&path) {
             Ok(raw) => raw,
             Err(error) => {
@@ -153,10 +164,19 @@ pub fn check(root: &Path, deep: bool, fix: bool) -> Result<Report> {
                 continue;
             }
         };
-        report.objects += 1;
-        report.bytes += meta.size;
+        if deleted {
+            report.deleted_objects += 1;
+            report.deleted_bytes += meta.size;
+        } else {
+            report.objects += 1;
+            report.bytes += meta.size;
+        }
         let expected_shard = &sha256_hex(&meta.key)[..2];
-        let expected_name = format!("{}.json", sha256_hex(&meta.key));
+        let expected_name = format!(
+            "{}.{}",
+            sha256_hex(&meta.key),
+            if deleted { "trash" } else { "json" }
+        );
         if path.file_name().and_then(|value| value.to_str()) != Some(expected_name.as_str())
             || path.parent().and_then(|value| value.file_name())
                 != Path::new(expected_shard).file_name()
@@ -166,7 +186,7 @@ pub fn check(root: &Path, deep: bool, fix: bool) -> Result<Report> {
                 path.display()
             ));
         }
-        if !keys.insert((bucket.clone(), meta.key.clone())) {
+        if !keys.insert((bucket.clone(), meta.key.clone(), deleted)) {
             report
                 .invalid_metadata
                 .push(format!("{}: duplicate key {}", path.display(), meta.key));
@@ -281,7 +301,7 @@ pub fn stats(root: &Path) -> Result<Stats> {
         bail!("Data directory does not exist: {}", root.display());
     }
     let mut stats = Stats::default();
-    for (bucket, path) in metadata_files(root)? {
+    for (bucket, path, deleted) in metadata_files(root)? {
         let raw = fs::read(&path).with_context(|| format!("Read metadata {}", path.display()))?;
         let meta: Meta = serde_json::from_slice(&raw)
             .with_context(|| format!("Parse metadata {}", path.display()))?;
@@ -289,11 +309,18 @@ pub fn stats(root: &Path) -> Result<Stats> {
             .and_then(|path| fs::metadata(path).ok())
             .map_or(0, |metadata| metadata.len());
         let entry = stats.buckets.entry(bucket).or_default();
-        entry.objects += 1;
-        entry.bytes += meta.size;
+        if deleted {
+            entry.deleted_objects += 1;
+            entry.deleted_bytes += meta.size;
+            stats.deleted_objects += 1;
+            stats.deleted_bytes += meta.size;
+        } else {
+            entry.objects += 1;
+            entry.bytes += meta.size;
+            stats.objects += 1;
+            stats.bytes += meta.size;
+        }
         entry.disk_bytes += disk_bytes;
-        stats.objects += 1;
-        stats.bytes += meta.size;
         stats.disk_bytes += disk_bytes;
     }
     Ok(stats)

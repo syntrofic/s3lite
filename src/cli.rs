@@ -3,6 +3,7 @@
 use crate::{
     config::{ScopedKey, check_key, load_scoped_keys, parse_scoped_keys, write_scoped_keys},
     fsck,
+    store::Store,
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
@@ -36,6 +37,12 @@ pub enum Command {
     Fsck(FsckArgs),
     /// Show object counts and storage usage offline.
     Stats(StatsArgs),
+    /// Inspect or abort multipart uploads offline.
+    #[command(subcommand)]
+    Uploads(UploadsCommand),
+    /// Inspect, restore or purge soft-deleted objects offline.
+    #[command(subcommand)]
+    Trash(TrashCommand),
 }
 
 #[derive(Args, Debug)]
@@ -109,6 +116,76 @@ pub struct KeyRemoveArgs {
     /// Print machine-readable JSON.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum UploadsCommand {
+    /// List multipart uploads without starting the server.
+    List(UploadsListArgs),
+    /// Abort one multipart upload. Stop s3lite before using this command.
+    Abort(UploadAbortArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct UploadsListArgs {
+    #[arg(long, default_value = "s3lite-data")]
+    pub data: PathBuf,
+    #[arg(long)]
+    pub bucket: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct UploadAbortArgs {
+    #[arg(long, default_value = "s3lite-data")]
+    pub data: PathBuf,
+    #[arg(long)]
+    pub upload_id: String,
+    #[arg(long)]
+    pub yes: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TrashCommand {
+    /// List soft-deleted objects.
+    List(TrashListArgs),
+    /// Restore one soft-deleted object.
+    Restore(TrashRestoreArgs),
+    /// Permanently purge one soft-deleted object.
+    Purge(TrashPurgeArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct TrashListArgs {
+    #[arg(long, default_value = "s3lite-data")]
+    pub data: PathBuf,
+    #[arg(long)]
+    pub bucket: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct TrashRestoreArgs {
+    #[arg(long, default_value = "s3lite-data")]
+    pub data: PathBuf,
+    #[arg(long)]
+    pub bucket: String,
+    #[arg(long)]
+    pub key: String,
+}
+
+#[derive(Args, Debug)]
+pub struct TrashPurgeArgs {
+    #[arg(long, default_value = "s3lite-data")]
+    pub data: PathBuf,
+    #[arg(long)]
+    pub bucket: String,
+    #[arg(long)]
+    pub key: String,
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Args, Debug)]
@@ -371,6 +448,125 @@ fn key_rotate(args: KeyRemoveArgs) -> Result<()> {
     }
 }
 
+fn upload_records(data: &Path, bucket: Option<&str>) -> Result<Vec<serde_json::Value>> {
+    let mut records = Vec::new();
+    let root = data.join(".uploads");
+    if !root.is_dir() {
+        return Ok(records);
+    }
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let raw = match fs::read(entry.path().join("upload.json")) {
+            Ok(raw) => raw,
+            Err(_) => continue,
+        };
+        let upload: serde_json::Value = serde_json::from_slice(&raw)?;
+        if bucket.is_some_and(|bucket| upload["bucket"].as_str() != Some(bucket)) {
+            continue;
+        }
+        let mut record = upload;
+        record["upload_id"] =
+            serde_json::Value::String(entry.file_name().to_string_lossy().into_owned());
+        records.push(record);
+    }
+    records.sort_by(|left, right| {
+        left["bucket"]
+            .as_str()
+            .cmp(&right["bucket"].as_str())
+            .then(left["key"].as_str().cmp(&right["key"].as_str()))
+            .then(left["upload_id"].as_str().cmp(&right["upload_id"].as_str()))
+    });
+    Ok(records)
+}
+
+fn uploads_list(args: UploadsListArgs) -> Result<()> {
+    let records = upload_records(&args.data, args.bucket.as_deref())?;
+    if args.json {
+        print_json(&records)
+    } else {
+        println!(
+            "{:<36} {:<24} {:<40} UPLOAD ID",
+            "BUCKET", "KEY", "INITIATED"
+        );
+        for record in records {
+            println!(
+                "{:<36} {:<24} {:<40} {}",
+                record["bucket"].as_str().unwrap_or("?"),
+                record["key"].as_str().unwrap_or("?"),
+                record["initiated_ms"].as_i64().unwrap_or_default(),
+                record["upload_id"].as_str().unwrap_or("?")
+            );
+        }
+        Ok(())
+    }
+}
+
+fn uploads_abort(args: UploadAbortArgs) -> Result<()> {
+    ensure!(args.yes, "Pass --yes to confirm aborting the upload");
+    ensure!(
+        uuid::Uuid::parse_str(&args.upload_id).is_ok(),
+        "Invalid upload ID"
+    );
+    let path = args.data.join(".uploads").join(&args.upload_id);
+    ensure!(path.is_dir(), "Upload not found: {}", args.upload_id);
+    fs::remove_dir_all(path)?;
+    println!("Aborted {}", args.upload_id);
+    Ok(())
+}
+
+fn trash_list(args: TrashListArgs) -> Result<()> {
+    let store = Store::open_with_trash(&args.data, 1)?;
+    let buckets: Vec<String> = match &args.bucket {
+        Some(bucket) => vec![bucket.clone()],
+        None => store.buckets().into_iter().map(|(name, _)| name).collect(),
+    };
+    let mut records = Vec::new();
+    for bucket in buckets {
+        for (key, meta) in store.list_deleted(&bucket) {
+            records.push(serde_json::json!({
+                "bucket": bucket,
+                "key": key,
+                "size": meta.size,
+                "deleted_ms": meta.deleted_ms,
+                "modified_ms": meta.modified_ms,
+            }));
+        }
+    }
+    if args.json {
+        print_json(&records)
+    } else {
+        println!("{:<32} {:<48} {:>12} DELETED MS", "BUCKET", "KEY", "BYTES");
+        for record in records {
+            println!(
+                "{:<32} {:<48} {:>12} {}",
+                record["bucket"].as_str().unwrap_or("?"),
+                record["key"].as_str().unwrap_or("?"),
+                record["size"].as_u64().unwrap_or_default(),
+                record["deleted_ms"].as_i64().unwrap_or_default()
+            );
+        }
+        Ok(())
+    }
+}
+
+fn trash_restore(args: TrashRestoreArgs) -> Result<()> {
+    let store = Store::open_with_trash(&args.data, 1)?;
+    store.restore(&args.bucket, &args.key)?;
+    println!("Restored {}/{}", args.bucket, args.key);
+    Ok(())
+}
+
+fn trash_purge(args: TrashPurgeArgs) -> Result<()> {
+    ensure!(
+        args.yes,
+        "Pass --yes to confirm permanently purging the object"
+    );
+    let store = Store::open_with_trash(&args.data, 1)?;
+    store.purge_deleted(&args.bucket, &args.key)?;
+    println!("Purged {}/{}", args.bucket, args.key);
+    Ok(())
+}
+
 pub async fn run(command: Option<Command>) -> Result<()> {
     match command {
         None => crate::run_server().await,
@@ -385,8 +581,12 @@ pub async fn run(command: Option<Command>) -> Result<()> {
                 print_json(&report)?;
             } else {
                 println!(
-                    "Objects: {}  Buckets: {}  Logical bytes: {}",
-                    report.objects, report.buckets, report.bytes
+                    "Objects: {}  Trash: {}  Buckets: {}  Logical bytes: {}  Trash bytes: {}",
+                    report.objects,
+                    report.deleted_objects,
+                    report.buckets,
+                    report.bytes,
+                    report.deleted_bytes
                 );
                 println!(
                     "Orphan data: {}  Temp files: {}  Stale uploads: {}",
@@ -419,21 +619,35 @@ pub async fn run(command: Option<Command>) -> Result<()> {
                 print_json(&stats)
             } else {
                 println!(
-                    "{:<32} {:>10} {:>16} {:>16}",
-                    "BUCKET", "OBJECTS", "LOGICAL BYTES", "DISK BYTES"
+                    "{:<32} {:>10} {:>16} {:>16} {:>10} {:>16}",
+                    "BUCKET", "OBJECTS", "LOGICAL BYTES", "DISK BYTES", "TRASH", "TRASH BYTES"
                 );
                 for (bucket, stats) in stats.buckets {
                     println!(
-                        "{:<32} {:>10} {:>16} {:>16}",
-                        bucket, stats.objects, stats.bytes, stats.disk_bytes
+                        "{:<32} {:>10} {:>16} {:>16} {:>10} {:>16}",
+                        bucket,
+                        stats.objects,
+                        stats.bytes,
+                        stats.disk_bytes,
+                        stats.deleted_objects,
+                        stats.deleted_bytes
                     );
                 }
                 println!(
-                    "Total: {} objects, {} logical bytes, {} disk bytes",
-                    stats.objects, stats.bytes, stats.disk_bytes
+                    "Total: {} objects, {} trash objects, {} logical bytes, {} disk bytes, {} trash bytes",
+                    stats.objects,
+                    stats.deleted_objects,
+                    stats.bytes,
+                    stats.disk_bytes,
+                    stats.deleted_bytes
                 );
                 Ok(())
             }
         }
+        Some(Command::Uploads(UploadsCommand::List(args))) => uploads_list(args),
+        Some(Command::Uploads(UploadsCommand::Abort(args))) => uploads_abort(args),
+        Some(Command::Trash(TrashCommand::List(args))) => trash_list(args),
+        Some(Command::Trash(TrashCommand::Restore(args))) => trash_restore(args),
+        Some(Command::Trash(TrashCommand::Purge(args))) => trash_purge(args),
     }
 }

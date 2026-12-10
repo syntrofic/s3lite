@@ -17,13 +17,13 @@ Syntrofic 的图片服务（`image-service`）通过 S3 协议从这里拉取原
 | 类别 | 操作 |
 | --- | --- |
 | 桶 | ListBuckets、CreateBucket、HeadBucket、DeleteBucket（须为空）、GetBucketLocation |
-| 对象 | PutObject、GetObject（单段 `Range`、`If-Match`/`If-None-Match`/`If-(Un)Modified-Since`、`response-*` 覆盖头）、HeadObject、DeleteObject、DeleteObjects |
+| 对象 | PutObject、GetObject（单段 `Range`、`If-Match`/`If-None-Match`/`If-(Un)Modified-Since`、`response-*` 覆盖头）、HeadObject、DeleteObject、DeleteObjects、CopyObject |
 | 列举 | ListObjectsV2（`prefix`、`delimiter`、`max-keys`、`continuation-token`、`start-after`、`encoding-type=url`）、ListObjects（V1，`marker`） |
-| 分片上传 | CreateMultipartUpload、UploadPart、ListParts、CompleteMultipartUpload、AbortMultipartUpload；ETag 与 S3 相同（`md5(各分片 md5)-N`），除最后一片外每片至少 5 MiB |
+| 分片上传 | CreateMultipartUpload、UploadPart、UploadPartCopy、ListParts、ListMultipartUploads、CompleteMultipartUpload、AbortMultipartUpload；ETag 与 S3 相同（`md5(各分片 md5)-N`），除最后一片外每片至少 5 MiB |
 | 鉴权 | `Authorization` 头签名、预签名 URL（`X-Amz-*` 查询参数，最长 7 天）、`aws-chunked` 流式上传（逐块验证 `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` 签名，接受 `STREAMING-UNSIGNED-PAYLOAD-TRAILER`）、`x-amz-content-sha256` 与 `Content-MD5` 校验 |
 | 元数据 | `Content-Type`、`Cache-Control`、`Content-Disposition`、`Content-Encoding`、`Content-Language`、`Expires`、`x-amz-meta-*`；新写入对象保存内容 SHA-256 |
 
-未实现的请求返回标准的 `NotImplemented`：CopyObject/UploadPartCopy、版本控制、ACL/策略、标签、生命周期、对象锁、ListMultipartUploads、虚拟主机风格寻址等。权限模型：主密钥可读写全部桶；可另配只读密钥、按“桶/前缀”授权的范围密钥（见下文），并可把指定桶设为匿名只读。
+未实现的请求返回标准的 `NotImplemented`：版本控制、ACL/策略、标签、对象锁、虚拟主机风格寻址等。权限模型：主密钥可读写全部桶；可另配只读密钥、按“桶/前缀”授权的范围密钥（见下文），并可把指定桶设为匿名只读。范围密钥读取复制源对象时，源对象也必须位于同一组授权范围内。
 
 ## 范围密钥与签名注意事项
 
@@ -63,6 +63,15 @@ s3lite fsck --data ./data --fix
 
 # 查看容量
 s3lite stats --data ./data
+
+# 离线查看未完成分片；修改前停止服务
+s3lite uploads list --data ./data
+s3lite uploads abort --data ./data --upload-id <UUID> --yes
+
+# 软删除回收站；修改前停止服务
+s3lite trash list --data ./data
+s3lite trash restore --data ./data --bucket media --key app/old.jpg
+s3lite trash purge --data ./data --bucket media --key app/old.jpg --yes
 ```
 
 `init`、`key add` 和 `key rotate` 会把 secret 输出一次；后续列表和日志不输出 secret。修改 key 文件后需要重启服务。所有命令支持 `--json`，便于 AI 在管理员授权下调用。
@@ -102,6 +111,11 @@ docker run -d -p 9000:9000 -v s3lite-data:/data \
 | `S3LITE_CORS_ORIGINS` | 空 | 允许浏览器直传的来源，逗号分隔，`*` 表示任意来源 |
 | `S3LITE_MAX_OBJECT_BYTES` | 5 GiB | 单次 PUT 和分片合并后的对象上限 |
 | `S3LITE_MIN_PART_BYTES` | 5 MiB | 分片（最后一片除外）的最小字节数 |
+| `S3LITE_TRASH_DAYS` | 0 | 软删除保留天数；`0` 表示直接永久删除 |
+| `S3LITE_LIFECYCLE_FILE` | 空 | JSON 数组文件，每项为 `{"bucket":"media","prefix":"tmp/","expire_days":30}` |
+| `S3LITE_MAINTENANCE_INTERVAL_SECS` | 3600 | 清理过期回收站、未完成分片和生命周期对象的间隔 |
+
+软删除只改变 S3 可见性，不立即释放数据空间；超过保留天数后由维护任务永久清理。生命周期规则按对象最后修改时间匹配，过期后直接永久删除，不进入回收站。
 | `S3LITE_LOG` | `info` | 日志级别（`tracing` 过滤语法）；日志不记录密钥、签名和对象键 |
 
 健康检查：`GET /-/health` 返回 `204`。
@@ -118,7 +132,8 @@ SDK 需要开启路径风格，例如 Rust 的 `force_path_style(true)`、JavaSc
 
 ## 存储布局与一致性
 
-- `<桶>/<哈希前两位>/<sha256(键)>.json` 保存对象元数据，`…-<uuid>.data` 保存该版本的字节。
+- `<桶>/<哈希前两位>/<sha256(键)>.json` 保存活跃对象元数据，`…-<uuid>.data` 保存字节；启用回收站后，删除的对象元数据使用同目录的 `.trash` 扩展名，数据文件保留原位。
+- 回收站中的对象不出现在 S3 列举和读取中；可用 `s3lite trash restore` 恢复，或用 `trash purge` 永久删除。恢复目标已存在同名活跃对象时会拒绝覆盖。
 - 每次写入先完整写入并 `fsync` 到 `.tmp/`，再改名为新的数据文件，最后原子替换元数据文件；读者看到的总是完整的旧版本或新版本。
 - 新对象保存内容 SHA-256，`s3lite fsck --deep` 可检测静默损坏；旧对象没有 SHA-256 时仍检查元数据、文件存在性和大小。
 - 启动时从元数据重建内存索引，删除崩溃遗留的临时文件和无主数据文件；元数据指向的数据文件缺失时启动失败并提示运行 `fsck`，不会静默删除对象记录。
