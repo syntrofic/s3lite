@@ -24,6 +24,7 @@ pub enum BodyError {
 pub struct Received {
     pub size: u64,
     pub md5: [u8; 16],
+    pub sha256: [u8; 32],
 }
 
 enum Mode {
@@ -135,6 +136,7 @@ impl Intake {
         let stream = body.into_data_stream().map_err(std::io::Error::other);
         let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, StreamReader::new(stream));
         let mut md5 = Md5::new();
+        let mut content_sha256 = Sha256::new();
         let mut size = 0u64;
         match &self.mode {
             Mode::Plain { sha256 } => {
@@ -154,6 +156,7 @@ impl Intake {
                     }
                     let data = &buffer[..read];
                     md5.update(data);
+                    content_sha256.update(data);
                     if let Some(hasher) = &mut hasher {
                         hasher.update(data);
                     }
@@ -199,6 +202,7 @@ impl Intake {
                         }
                         let data = &buffer[..read];
                         md5.update(data);
+                        content_sha256.update(data);
                         if signer.is_some() {
                             hasher.update(data);
                         }
@@ -244,7 +248,11 @@ impl Intake {
                 return Err(BodyError::BadDigest);
             }
         }
-        Ok(Received { size, md5 })
+        Ok(Received {
+            size,
+            md5,
+            sha256: content_sha256.finalize().into(),
+        })
     }
 }
 

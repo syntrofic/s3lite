@@ -1,5 +1,7 @@
 mod body;
+mod cli;
 mod config;
+mod fsck;
 mod s3;
 mod sigv4;
 mod store;
@@ -7,10 +9,15 @@ mod xml;
 
 use anyhow::{Context, Result};
 use axum::Router;
+use clap::Parser;
 use std::{sync::Arc, time::Duration};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    cli::run(cli::Cli::parse().command).await
+}
+
+pub async fn run_server() -> Result<()> {
     tracing_subscriber::fmt()
         .with_target(false)
         .with_env_filter(
@@ -18,10 +25,6 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| "info".into()),
         )
         .init();
-    if std::env::args().nth(1).as_deref() == Some("--version") {
-        println!("s3lite {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
     let config = config::Config::load()?;
     let store = Arc::new(store::Store::open(&config.data).context("Open data directory")?);
     for bucket in config.buckets.iter().chain(&config.public_buckets) {

@@ -21,7 +21,7 @@ Syntrofic 的图片服务（`image-service`）通过 S3 协议从这里拉取原
 | 列举 | ListObjectsV2（`prefix`、`delimiter`、`max-keys`、`continuation-token`、`start-after`、`encoding-type=url`）、ListObjects（V1，`marker`） |
 | 分片上传 | CreateMultipartUpload、UploadPart、ListParts、CompleteMultipartUpload、AbortMultipartUpload；ETag 与 S3 相同（`md5(各分片 md5)-N`），除最后一片外每片至少 5 MiB |
 | 鉴权 | `Authorization` 头签名、预签名 URL（`X-Amz-*` 查询参数，最长 7 天）、`aws-chunked` 流式上传（逐块验证 `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` 签名，接受 `STREAMING-UNSIGNED-PAYLOAD-TRAILER`）、`x-amz-content-sha256` 与 `Content-MD5` 校验 |
-| 元数据 | `Content-Type`、`Cache-Control`、`Content-Disposition`、`Content-Encoding`、`Content-Language`、`Expires`、`x-amz-meta-*` |
+| 元数据 | `Content-Type`、`Cache-Control`、`Content-Disposition`、`Content-Encoding`、`Content-Language`、`Expires`、`x-amz-meta-*`；新写入对象保存内容 SHA-256 |
 
 未实现的请求返回标准的 `NotImplemented`：CopyObject/UploadPartCopy、版本控制、ACL/策略、标签、生命周期、对象锁、ListMultipartUploads、虚拟主机风格寻址等。权限模型：主密钥可读写全部桶；可另配只读密钥、按“桶/前缀”授权的范围密钥（见下文），并可把指定桶设为匿名只读。
 
@@ -35,6 +35,37 @@ Syntrofic 的图片服务（`image-service`）通过 S3 协议从这里拉取原
 - `"read_only": true` 的范围密钥再限制为 GET/HEAD。
 
 SigV4 对查询串有严格要求：服务端先对参数名和值做百分号解码（权限判断用解码后的值），再按规范重新编码、按名称排序后验签。规范编码里除 `A-Z a-z 0-9 - . _ ~` 外的字符都要编码，所以 `prefix=app/` 签名时必须写成 `prefix=app%2F`，且请求行里的查询串要与签名所用的一致。AWS SDK 和 AWS CLI 会自动处理；自己拼 SigV4 的客户端如果在签名里漏编码 `/`，会得到 `403 SignatureDoesNotMatch`，容易误判为权限不足（权限不足是 `AccessDenied`）。
+
+## 命令行管理
+
+key 由管理员在本地管理，不提供 Web 控制台或在线账号系统。
+
+```sh
+# 初始化数据目录、环境文件和范围 key 文件；管理员 secret 只输出一次
+s3lite init --data ./data --env-file ./s3lite.env --keys-file ./s3lite-keys.json
+
+# 添加应用 key；可重复 --scope，也可添加为只读
+s3lite key add --file ./s3lite-keys.json --name chronoframe \
+  --scope media/chronoframe/ --read-only
+
+# 列表永不输出 secret
+s3lite key list --file ./s3lite-keys.json
+
+# 轮换或删除
+s3lite key rotate --file ./s3lite-keys.json --access-key-id CHRONOFRAME_XXXX
+s3lite key remove --file ./s3lite-keys.json --access-key-id CHRONOFRAME_XXXX
+
+# 离线完整性检查；--deep 重新计算内容 SHA-256
+s3lite fsck --data ./data --deep
+
+# 只修复孤儿数据、临时文件和超过 7 天的未完成分片上传
+s3lite fsck --data ./data --fix
+
+# 查看容量
+s3lite stats --data ./data
+```
+
+`init`、`key add` 和 `key rotate` 会把 secret 输出一次；后续列表和日志不输出 secret。修改 key 文件后需要重启服务。所有命令支持 `--json`，便于 AI 在管理员授权下调用。
 
 ## 运行
 
@@ -89,7 +120,9 @@ SDK 需要开启路径风格，例如 Rust 的 `force_path_style(true)`、JavaSc
 
 - `<桶>/<哈希前两位>/<sha256(键)>.json` 保存对象元数据，`…-<uuid>.data` 保存该版本的字节。
 - 每次写入先完整写入并 `fsync` 到 `.tmp/`，再改名为新的数据文件，最后原子替换元数据文件；读者看到的总是完整的旧版本或新版本。
-- 启动时从元数据重建内存索引，删除崩溃遗留的临时文件和无主数据文件；超过 7 天未完成的分片上传每小时清理一次。
+- 新对象保存内容 SHA-256，`s3lite fsck --deep` 可检测静默损坏；旧对象没有 SHA-256 时仍检查元数据、文件存在性和大小。
+- 启动时从元数据重建内存索引，删除崩溃遗留的临时文件和无主数据文件；元数据指向的数据文件缺失时启动失败并提示运行 `fsck`，不会静默删除对象记录。
+- 超过 7 天未完成的分片上传每小时清理一次。
 - 列举在内存索引上完成，不扫描磁盘。每个对象在内存中约占一个键加一条元数据的大小。
 
 ## 验证
@@ -103,14 +136,7 @@ cargo build --locked && bash tests/awscli.sh   # AWS CLI v2 兼容性测试
 
 ### 持续集成
 
-CI 定义在 [`ci/github-workflow.yml`](ci/github-workflow.yml)，包括 fmt、clippy、测试、AWS CLI 兼容性测试，以及 Docker 镜像构建与冒烟测试。推送这个仓库所用的令牌没有 GitHub `workflow` 权限，所以文件暂时没放进 `.github/workflows/`。启用方法：由有该权限的账号把文件移到 `.github/workflows/ci.yml` 后提交。可以在网页上新建该文件并粘贴内容，也可以先执行 `gh auth refresh -s workflow`，再运行：
-
-```sh
-git mv ci/github-workflow.yml .github/workflows/ci.yml
-git commit -m "Enable CI" && git push
-```
-
-在开发机上的实测（x86_64 Linux，release 构建，glibc 动态链接）：二进制 1.8 MB（musl 静态链接版 1.9 MB）；空闲常驻内存约 4 MB；用 AWS CLI 分片上传并下载 200 MB 文件、同时用 32 个并发连接写入 3000 个 20 KB 对象后，峰值常驻内存约 40 MB。
+CI 定义在 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)，对 `main` 推送和所有 PR 自动执行 fmt、clippy、单元测试、AWS SDK for Rust 端到端测试、AWS CLI 兼容性测试，以及 Docker 镜像构建与冒烟测试。
 
 ## 许可证
 

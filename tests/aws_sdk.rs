@@ -559,6 +559,50 @@ async fn aws_sdk_round_trip() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn fsck_detects_same_size_content_corruption() {
+    let data = temp_dir();
+    let port = free_port();
+    let server = start(&data, port);
+    let s3 = client(server.port, SECRET);
+    s3.put_object()
+        .bucket("photos")
+        .key("corrupt-me.jpg")
+        .body(ByteStream::from_static(b"original-content"))
+        .send()
+        .await
+        .unwrap();
+    drop(server);
+
+    let mut corrupted = None;
+    for shard in std::fs::read_dir(data.join("photos")).unwrap() {
+        let shard = shard.unwrap();
+        if !shard.path().is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(shard.path()).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().and_then(|value| value.to_str()) == Some("data") {
+                std::fs::write(&path, b"modified-content").unwrap();
+                corrupted = Some(path);
+            }
+        }
+    }
+    assert!(corrupted.is_some());
+    let output = Command::new(env!("CARGO_BIN_EXE_s3lite"))
+        .arg("fsck")
+        .arg("--data")
+        .arg(&data)
+        .arg("--deep")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["checksum_mismatch"].as_array().unwrap().len(), 1);
+    std::fs::remove_dir_all(data).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn read_only_key_cannot_write() {
     let data = temp_dir();
     let server = start(&data, free_port());

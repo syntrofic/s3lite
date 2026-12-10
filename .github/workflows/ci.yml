@@ -1,4 +1,3 @@
-# 启用方法见 README「持续集成」一节：移到 .github/workflows/ci.yml 即可生效。
 name: CI
 
 on:
@@ -26,6 +25,7 @@ jobs:
           aws --version
           cargo build --locked
           bash tests/awscli.sh
+          bash tests/crash.sh target/debug/s3lite
 
   docker:
     runs-on: ubuntu-latest
