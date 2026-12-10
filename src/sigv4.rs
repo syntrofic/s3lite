@@ -306,7 +306,7 @@ pub fn verify(
     if (signed_at - now).num_seconds().abs() > MAX_SKEW_SECONDS {
         return Err(AuthError::Skewed);
     }
-    let payload = first_header("x-amz-content-sha256").ok_or(AuthError::Malformed)?;
+    let payload = first_header("x-amz-content-sha256").unwrap_or_else(|| EMPTY_SHA256.to_owned());
     let secret = lookup(credential.access_key).ok_or(AuthError::UnknownAccessKey)?;
     let canonical = canonical_request(parts, signed_headers, &payload, false)?;
     let scope = format!(

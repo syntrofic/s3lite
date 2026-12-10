@@ -1,7 +1,9 @@
 mod body;
+mod checksum;
 mod cli;
 mod config;
 mod fsck;
+mod metrics;
 mod s3;
 mod sigv4;
 mod store;
@@ -66,7 +68,11 @@ pub async fn run_server() -> Result<()> {
             }
         }
     });
-    let app = Arc::new(s3::App { config, store });
+    let app = Arc::new(s3::App {
+        config,
+        store,
+        metrics: metrics::Metrics::default(),
+    });
     let router = Router::new().fallback(s3::handle).with_state(app);
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
