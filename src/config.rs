@@ -82,17 +82,19 @@ impl Scope {
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct ScopedKey {
-    access_key_id: String,
-    secret_access_key: String,
+pub(crate) struct ScopedKey {
+    pub(crate) access_key_id: String,
+    pub(crate) secret_access_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
     #[serde(default)]
-    read_only: bool,
-    scopes: Vec<String>,
+    pub(crate) read_only: bool,
+    pub(crate) scopes: Vec<String>,
 }
 
-fn check_key(access: &str, secret: &str) -> Result<()> {
+pub(crate) fn check_key(access: &str, secret: &str) -> Result<()> {
     ensure!(
         (3..=128).contains(&access.len())
             && access.bytes().all(|b| b.is_ascii_graphic() && b != b'/'),
@@ -103,6 +105,42 @@ fn check_key(access: &str, secret: &str) -> Result<()> {
         "Secret access keys must have at least 8 characters"
     );
     Ok(())
+}
+
+pub(crate) fn load_scoped_keys(path: &std::path::Path) -> Result<Vec<ScopedKey>> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("Read {}", path.display()))?;
+    serde_json::from_str(&text).context("Parse scoped keys file")
+}
+
+pub(crate) fn write_scoped_keys(path: &std::path::Path, keys: &[ScopedKey]) -> Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        serde_json::to_writer_pretty(&mut file, keys)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
 }
 
 /// Parse the JSON array of scoped keys. Scopes look like `bucket/` or `bucket/some/prefix/`.

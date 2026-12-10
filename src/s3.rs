@@ -834,7 +834,17 @@ async fn put_object(app: &App, ctx: &Ctx<'_>, body: Body, intake: Intake) -> Res
     let path = temp.release();
     let etag = hex::encode(received.md5);
     let meta = tokio::task::spawn_blocking(move || {
-        store.publish(&bucket, &key, &path, received.size, etag, stored)
+        store.publish(
+            &bucket,
+            &key,
+            crate::store::Written {
+                path,
+                size: received.size,
+                etag,
+                sha256: hex::encode(received.sha256),
+            },
+            stored,
+        )
     })
     .await
     .map_err(internal)?
@@ -1174,6 +1184,7 @@ async fn upload_part(app: &App, ctx: &Ctx<'_>, body: Body, intake: Intake) -> Re
                 path,
                 size: received.size,
                 etag,
+                sha256: hex::encode(received.sha256),
             },
         )
     })

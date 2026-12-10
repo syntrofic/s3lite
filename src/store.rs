@@ -13,6 +13,7 @@ use crate::sigv4::sha256_hex;
 use anyhow::{Context, Result};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
@@ -41,10 +42,12 @@ pub struct Meta {
     pub size: u64,
     /// Hex ETag without quotes; multipart objects carry a `-N` suffix.
     pub etag: String,
+    #[serde(default)]
+    pub sha256: Option<String>,
     pub modified_ms: i64,
     #[serde(flatten)]
     pub attributes: Attributes,
-    data: String,
+    pub(crate) data: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -93,6 +96,8 @@ pub struct Part {
     pub number: u32,
     pub etag: String,
     pub size: u64,
+    #[serde(default)]
+    pub sha256: Option<String>,
     pub modified_ms: i64,
     file: String,
 }
@@ -103,6 +108,7 @@ pub struct Written {
     pub size: u64,
     /// Hex MD5 of the content.
     pub etag: String,
+    pub sha256: String,
 }
 
 pub struct Store {
@@ -274,11 +280,15 @@ impl Store {
         &self,
         bucket: &str,
         key: &str,
-        temp: &Path,
-        size: u64,
-        etag: String,
+        written: Written,
         attributes: Attributes,
     ) -> Result<Arc<Meta>> {
+        let Written {
+            path: temp,
+            size,
+            etag,
+            sha256,
+        } = written;
         let (shard, hash) = key_paths(key);
         let bucket_dir = self.root.join(bucket);
         let data = format!("{shard}/{hash}-{}.data", uuid::Uuid::new_v4());
@@ -286,6 +296,7 @@ impl Store {
             key: key.to_owned(),
             size,
             etag,
+            sha256: Some(sha256),
             modified_ms: now_ms(),
             attributes,
             data,
@@ -297,7 +308,7 @@ impl Store {
         }
         fs::create_dir_all(bucket_dir.join(&shard))?;
         let data_path = bucket_dir.join(&meta.data);
-        if let Err(error) = fs::rename(temp, &data_path) {
+        if let Err(error) = fs::rename(&temp, &data_path) {
             let _ = fs::remove_file(temp);
             return Err(error.into());
         }
@@ -441,6 +452,7 @@ impl Store {
             path: temp,
             size,
             etag,
+            sha256,
         } = written;
         let temp = temp.as_path();
         let result = (|| {
@@ -452,6 +464,7 @@ impl Store {
                 number,
                 etag,
                 size,
+                sha256: Some(sha256),
                 modified_ms: now_ms(),
                 file,
             };
@@ -540,6 +553,7 @@ impl Store {
         }
         let temp = self.temp_path();
         let mut combined = Md5::new();
+        let mut content_sha256 = Sha256::new();
         let mut assemble = || -> Result<()> {
             let mut output = fs::File::create(&temp)?;
             let mut buffer = vec![0; 256 * 1024];
@@ -551,6 +565,7 @@ impl Store {
                         break;
                     }
                     output.write_all(&buffer[..read])?;
+                    content_sha256.update(&buffer[..read]);
                 }
                 combined.update(hex::decode(&part.etag)?);
             }
@@ -562,7 +577,17 @@ impl Store {
             return Err(error);
         }
         let etag = format!("{}-{}", hex::encode(combined.finalize()), chosen.len());
-        let meta = self.publish(bucket, key, &temp, total, etag, upload.attributes)?;
+        let meta = self.publish(
+            bucket,
+            key,
+            Written {
+                path: temp,
+                size: total,
+                etag,
+                sha256: hex::encode(content_sha256.finalize()),
+            },
+            upload.attributes,
+        )?;
         let _ = fs::remove_dir_all(&dir);
         Ok(meta)
     }
@@ -613,8 +638,11 @@ fn load_bucket(dir: &Path) -> Result<BTreeMap<String, Arc<Meta>>> {
                         referenced.insert(dir.join(&meta.data));
                         objects.insert(meta.key.clone(), Arc::new(meta));
                     } else {
-                        tracing::warn!("Dropping object metadata without data");
-                        fs::remove_file(&path)?;
+                        anyhow::bail!(
+                            "Object metadata {} points to missing data {}; run s3lite fsck and restore from backup",
+                            path.display(),
+                            dir.join(&meta.data).display()
+                        );
                     }
                 }
                 Some("data") => data_files.push(path),
@@ -639,13 +667,17 @@ mod tests {
         let temp = store.temp_path();
         fs::write(&temp, body).unwrap();
         let etag = hex::encode(Md5::digest(body));
+        let sha256 = hex::encode(Sha256::digest(body));
         store
             .publish(
                 "photos",
                 key,
-                &temp,
-                body.len() as u64,
-                etag,
+                Written {
+                    path: temp,
+                    size: body.len() as u64,
+                    etag,
+                    sha256,
+                },
                 Attributes::default(),
             )
             .unwrap()
@@ -714,6 +746,25 @@ mod tests {
     }
 
     #[test]
+    fn startup_cleans_orphans_but_refuses_missing_object_data() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store.create_bucket("photos").unwrap();
+        fs::create_dir_all(root.path().join("photos/aa")).unwrap();
+        fs::write(root.path().join("photos/aa/orphan.data"), b"partial").unwrap();
+        fs::write(store.temp_path(), b"interrupted").unwrap();
+        drop(store);
+        let store = Store::open(root.path()).unwrap();
+        assert!(!root.path().join("photos/aa/orphan.data").exists());
+        let meta = put(&store, "important.jpg", b"important");
+        let data = store.data_path("photos", &meta);
+        drop(store);
+        fs::remove_file(data).unwrap();
+        let error = Store::open(root.path()).err().unwrap();
+        assert!(error.to_string().contains("missing data"));
+    }
+
+    #[test]
     fn assembles_multipart_uploads_with_s3_etags() {
         let root = std::env::temp_dir().join(format!("s3lite-store-{}", uuid::Uuid::new_v4()));
         let store = Store::open(&root).unwrap();
@@ -726,6 +777,7 @@ mod tests {
             let temp = store.temp_path();
             fs::write(&temp, &body).unwrap();
             let etag = hex::encode(Md5::digest(&body));
+            let sha256 = hex::encode(Sha256::digest(&body));
             store
                 .put_part(
                     "photos",
@@ -736,6 +788,7 @@ mod tests {
                         path: temp,
                         size: body.len() as u64,
                         etag: etag.clone(),
+                        sha256,
                     },
                 )
                 .unwrap();
